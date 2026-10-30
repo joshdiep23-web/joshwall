@@ -127,13 +127,23 @@ class WebForm : Form
         core.Settings.IsStatusBarEnabled = false;
         core.Settings.AreBrowserAcceleratorKeysEnabled = false;
         core.NewWindowRequested += (_, e) => { e.Handled = true; try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(e.Uri) { UseShellExecute = true }); } catch { } };
-        core.NavigationCompleted += (_, e) =>
+        core.NavigationCompleted += async (_, e) =>
         {
             var src = core.Source ?? "";
             if (e.HttpStatusCode == 401 || src.Contains("/signin", StringComparison.OrdinalIgnoreCase))
+            {
+                _sawSignIn = true;
                 NeedsSignIn?.Invoke();
+            }
             else if (!e.IsSuccess && e.WebErrorStatus != CoreWebView2WebErrorStatus.OperationCanceled)
                 _retry.Start(); // offline / server hiccup: try again in 30 s
+            else if (StayOnUrl && e.IsSuccess && !SameUrl(src, _url))
+            {
+                // Signed in inside the window, or the site dropped the #wallpaper ending: go back to the
+                // configured page with a full reload so the page reads its mode from the address.
+                if (_sawSignIn) { _sawSignIn = false; await Web.KeepSignedIn(core, new[] { _url }, 30); }
+                await GoHome();
+            }
         };
         OnCoreReady(core);
         core.Navigate(url);
@@ -141,7 +151,44 @@ class WebForm : Form
 
     protected virtual void OnCoreReady(CoreWebView2 core) { }
 
-    public void Reload() { try { View.CoreWebView2?.Navigate(_url); } catch { } }
+    /// <summary>Wallpapers and the screen saver always come back to their own page; the sign-in window does not.</summary>
+    protected bool StayOnUrl = true;
+    bool _sawSignIn;
+    DateTime _lastHome = DateTime.MinValue;
+
+    static bool SameUrl(string a, string b) =>
+        string.Equals(a?.TrimEnd('/'), b?.TrimEnd('/'), StringComparison.OrdinalIgnoreCase);
+
+    async Task GoHome()
+    {
+        var core = View.CoreWebView2;
+        if (core == null || (DateTime.Now - _lastHome).TotalSeconds < 5) return; // never loop
+        _lastHome = DateTime.Now;
+        try
+        {
+            var cur = new Uri(core.Source);
+            var want = new Uri(_url);
+            if (cur.GetLeftPart(UriPartial.Path).Equals(want.GetLeftPart(UriPartial.Path), StringComparison.OrdinalIgnoreCase))
+            {
+                // Only the #ending differs: a plain navigate would not reload, so swap the address and reload.
+                await core.ExecuteScriptAsync($"history.replaceState(null,'',{JsonSerializer.Serialize(_url)});location.reload();");
+                return;
+            }
+        }
+        catch { }
+        core.Navigate(_url);
+    }
+
+    public void Reload()
+    {
+        try
+        {
+            var core = View.CoreWebView2;
+            if (core == null) return;
+            if (SameUrl(core.Source, _url)) core.Reload(); else _ = GoHome();
+        }
+        catch { }
+    }
     public void SetMuted(bool m) { if (View.CoreWebView2 != null) View.CoreWebView2.IsMuted = m; }
 }
 
@@ -203,6 +250,7 @@ class SignInWindow : WebForm
     public SignInWindow()
     {
         Text = "JoshWall - sign in once";
+        StayOnUrl = false;
         Size = new Size(1000, 780);
         StartPosition = FormStartPosition.CenterScreen;
         Icon = App.MakeIcon();

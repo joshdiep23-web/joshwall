@@ -280,6 +280,7 @@ class App : ApplicationContext
     readonly NotifyIcon _tray;
     readonly System.Windows.Forms.Timer _idle = new() { Interval = 2000 };
     readonly System.Windows.Forms.Timer _keep = new() { Interval = 60000 };
+    readonly System.Windows.Forms.Timer _updates = new() { Interval = 6 * 3600 * 1000 };
     SignInWindow _signIn;
     bool _paused, _signInPrompted;
     uint _saverStartInput;
@@ -305,10 +306,16 @@ class App : ApplicationContext
             MessageBox.Show("JoshWall needs the Microsoft Edge WebView2 Runtime (built into Windows 11). Install it from Microsoft, then start JoshWall again.", "JoshWall");
             ExitThread(); return;
         }
-        if (Registry.CurrentUser.OpenSubKey(RunKey)?.GetValue("JoshWall") == null) SetStartup(true); // first run: start with Windows
+        // First run, or an older copy registered from Downloads: start with Windows from the installed copy.
+        var run = Registry.CurrentUser.OpenSubKey(RunKey)?.GetValue("JoshWall") as string;
+        if (run == null || !run.Contains(Environment.ProcessPath ?? "", StringComparison.OrdinalIgnoreCase)) SetStartup(true);
         _miStartup.Checked = IsStartup();
         await BuildWalls();
         _idle.Start(); _keep.Start();
+        _updates.Tick += async (_, _) => await Updater.CheckAndApply(false);
+        _updates.Start();
+        await Task.Delay(20000);
+        await Updater.CheckAndApply(false);
     }
 
     IEnumerable<string> AllUrls() => _cfg.Wallpapers.Append(_cfg.ScreenSaverUrl).Append(_cfg.SignInUrl);
@@ -437,6 +444,8 @@ class App : ApplicationContext
             SetStartup(!IsStartup()); _miStartup.Checked = IsStartup();
         });
         m.Items.Add(_miStartup);
+        m.Items.Add($"Check for updates (v{Updater.Current.ToString(3)})", null, async (_, _) => await Updater.CheckAndApply(true));
+        m.Items.Add("Set update key", null, (_, _) => Updater.AskForKey());
         m.Items.Add("Edit pages (settings file)", null, (_, _) =>
         {
             try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("notepad.exe", $"\"{Config.FilePath}\"") { UseShellExecute = true }); } catch { }
@@ -491,11 +500,149 @@ class App : ApplicationContext
 static class Program
 {
     [STAThread]
-    static void Main()
+    static void Main(string[] args)
     {
-        using var single = new Mutex(true, "JoshWall.SingleInstance", out bool first);
-        if (!first) return;
+        // Self-update hand-off: JoshWall.exe --replace <target> <pid>
+        if (args.Length == 3 && args[0] == "--replace") { Updater.FinishReplace(args[1], int.Parse(args[2])); return; }
+
+        // Run from Downloads (or anywhere else): copy into its own folder and run from there.
+        if (Updater.InstallIfNeeded()) return;
+
+        var single = new Mutex(true, "JoshWall.SingleInstance", out bool first);
+        if (!first)
+        {
+            // An older copy is running: close it and take over.
+            Updater.CloseOtherCopies();
+            try { if (!single.WaitOne(10000)) return; } catch (AbandonedMutexException) { }
+        }
         ApplicationConfiguration.Initialize();
         Application.Run(new App());
+        GC.KeepAlive(single);
+    }
+}
+
+/// <summary>Installs to %LOCALAPPDATA%\JoshWall\app and keeps itself current from the GitHub releases.</summary>
+static class Updater
+{
+    const string Repo = "joshdiep23-web/joshwall";
+    public static Version Current => typeof(Updater).Assembly.GetName().Version ?? new Version(1, 0, 0);
+    static string AppDir => Path.Combine(Config.Dir, "app");
+    public static string InstalledExe => Path.Combine(AppDir, "JoshWall.exe");
+    static string KeyFile => Path.Combine(Config.Dir, "update.key");
+    static bool _busy;
+
+    /// <summary>Writes a fresh copy (bytes only, so it carries no download mark) and starts it.</summary>
+    public static bool InstallIfNeeded()
+    {
+        var me = Environment.ProcessPath;
+        if (me == null || string.Equals(Path.GetFullPath(me), Path.GetFullPath(InstalledExe), StringComparison.OrdinalIgnoreCase)) return false;
+        try
+        {
+            CloseOtherCopies();
+            Directory.CreateDirectory(AppDir);
+            if (File.Exists(InstalledExe))
+            {
+                var have = System.Diagnostics.FileVersionInfo.GetVersionInfo(InstalledExe).FileVersion;
+                if (Version.TryParse(have, out var hv) && hv > Current) { Start(InstalledExe); return true; } // keep the newer one
+            }
+            CopyBytes(me, InstalledExe);
+            Start(InstalledExe);
+            return true;
+        }
+        catch { return false; } // can't install: just run from here
+    }
+
+    static void CopyBytes(string from, string to)
+    {
+        var tmp = to + ".tmp";
+        File.WriteAllBytes(tmp, File.ReadAllBytes(from));
+        File.Move(tmp, to, true);
+    }
+
+    static void Start(string exe, string args = "") =>
+        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(exe, args) { UseShellExecute = false, WorkingDirectory = Path.GetDirectoryName(exe) });
+
+    public static void CloseOtherCopies()
+    {
+        var myId = Environment.ProcessId;
+        foreach (var p in System.Diagnostics.Process.GetProcessesByName("JoshWall"))
+        {
+            if (p.Id == myId) continue;
+            try { p.Kill(); p.WaitForExit(5000); } catch { }
+        }
+    }
+
+    public static void FinishReplace(string target, int pid)
+    {
+        try { System.Diagnostics.Process.GetProcessById(pid).WaitForExit(15000); } catch { }
+        for (int i = 0; i < 20; i++)
+        {
+            try { CopyBytes(Environment.ProcessPath, target); break; } catch { Thread.Sleep(500); }
+        }
+        Start(target);
+    }
+
+    // ---- update key (read-only GitHub token), stored encrypted for this Windows user only ----
+    static string ReadKey()
+    {
+        try { return File.Exists(KeyFile) ? System.Text.Encoding.UTF8.GetString(System.Security.Cryptography.ProtectedData.Unprotect(File.ReadAllBytes(KeyFile), null, System.Security.Cryptography.DataProtectionScope.CurrentUser)) : null; }
+        catch { return null; }
+    }
+
+    public static void AskForKey()
+    {
+        using var f = new Form { Text = "JoshWall - update key", Size = new Size(560, 210), StartPosition = FormStartPosition.CenterScreen, FormBorderStyle = FormBorderStyle.FixedDialog, MaximizeBox = false, MinimizeBox = false, Icon = App.MakeIcon() };
+        var lbl = new Label { Text = "Paste a GitHub fine-grained token with read-only Contents access to joshdiep23-web/joshwall. It is stored encrypted on this PC only.", Left = 14, Top = 12, Width = 520, Height = 40 };
+        var box = new TextBox { Left = 14, Top = 58, Width = 516, UseSystemPasswordChar = true };
+        var ok = new Button { Text = "Save", Left = 374, Top = 100, Width = 75, DialogResult = DialogResult.OK };
+        var cancel = new Button { Text = "Cancel", Left = 455, Top = 100, Width = 75, DialogResult = DialogResult.Cancel };
+        f.Controls.AddRange(new Control[] { lbl, box, ok, cancel });
+        f.AcceptButton = ok; f.CancelButton = cancel;
+        if (f.ShowDialog() != DialogResult.OK || string.IsNullOrWhiteSpace(box.Text)) return;
+        Directory.CreateDirectory(Config.Dir);
+        File.WriteAllBytes(KeyFile, System.Security.Cryptography.ProtectedData.Protect(System.Text.Encoding.UTF8.GetBytes(box.Text.Trim()), null, System.Security.Cryptography.DataProtectionScope.CurrentUser));
+        _ = CheckAndApply(true);
+    }
+
+    /// <summary>Checks the latest release; if newer, downloads it and hands off to it.</summary>
+    public static async Task CheckAndApply(bool tellMe)
+    {
+        if (_busy) return;
+        _busy = true;
+        try
+        {
+            var key = ReadKey();
+            if (key == null)
+            {
+                if (tellMe) MessageBox.Show("Updates need a one-time key. Use \"Set update key\" in the JW menu.", "JoshWall");
+                return;
+            }
+            using var http = new HttpClient();
+            http.DefaultRequestHeaders.UserAgent.ParseAdd("JoshWall/" + Current.ToString(3));
+            http.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", key);
+            http.DefaultRequestHeaders.Add("X-GitHub-Api-Version", "2022-11-28");
+            using var doc = JsonDocument.Parse(await http.GetStringAsync($"https://api.github.com/repos/{Repo}/releases/latest"));
+            var tag = doc.RootElement.GetProperty("tag_name").GetString()?.TrimStart('v') ?? "0";
+            if (!Version.TryParse(tag, out var latest) || latest <= Current)
+            {
+                if (tellMe) MessageBox.Show($"JoshWall is up to date (v{Current.ToString(3)}).", "JoshWall");
+                return;
+            }
+            var asset = doc.RootElement.GetProperty("assets").EnumerateArray()
+                .FirstOrDefault(a => a.GetProperty("name").GetString() == "JoshWall.exe");
+            if (asset.ValueKind != JsonValueKind.Object) return;
+            var req = new HttpRequestMessage(HttpMethod.Get, asset.GetProperty("url").GetString());
+            req.Headers.Accept.ParseAdd("application/octet-stream");
+            using var resp = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead);
+            resp.EnsureSuccessStatusCode();
+            var next = Path.Combine(AppDir, "JoshWall.next.exe");
+            Directory.CreateDirectory(AppDir);
+            await using (var fs = File.Create(next)) await resp.Content.CopyToAsync(fs);
+            var target = Environment.ProcessPath ?? InstalledExe;
+            Start(next, $"--replace \"{target}\" {Environment.ProcessId}");
+            Application.Exit();
+        }
+        catch (Exception ex) { if (tellMe) MessageBox.Show("Update check failed: " + ex.Message, "JoshWall"); }
+        finally { _busy = false; }
     }
 }

@@ -1,0 +1,443 @@
+// JoshWall — live web pages as interactive wallpapers (one per monitor) plus an idle screen saver.
+// Sign in once; session cookies are made persistent so the sign-in survives restarts and reboots.
+using System.Drawing.Drawing2D;
+using System.Runtime.InteropServices;
+using System.Text.Json;
+using Microsoft.Web.WebView2.Core;
+using Microsoft.Web.WebView2.WinForms;
+using Microsoft.Win32;
+
+namespace JoshWall;
+
+public class Config
+{
+    public List<string> Wallpapers { get; set; } = new()
+    {
+        "https://sofa.joshtools.com/spec-sheets.html#wallpaper",
+        "https://sofa.joshtools.com/sump-monster/#autoplay",
+    };
+    public string SignInUrl { get; set; } = "https://sofa.joshtools.com/signin";
+    public bool ScreenSaverOn { get; set; } = true;
+    public string ScreenSaverUrl { get; set; } = "https://sofa.joshtools.com/spec-sheets.html#screensaver-pc";
+    public int IdleMinutes { get; set; } = 10;
+    public bool Muted { get; set; } = true;
+    public int KeepSignedInDays { get; set; } = 30;
+
+    static readonly JsonSerializerOptions Opts = new() { WriteIndented = true };
+    public static string Dir => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "JoshWall");
+    public static string FilePath => Path.Combine(Dir, "settings.json");
+
+    public static Config Load()
+    {
+        Directory.CreateDirectory(Dir);
+        try
+        {
+            if (File.Exists(FilePath))
+                return JsonSerializer.Deserialize<Config>(File.ReadAllText(FilePath)) ?? new Config();
+        }
+        catch { /* bad file: fall back to defaults, keep the file for him to fix */ return new Config(); }
+        var c = new Config(); c.Save(); return c;
+    }
+    public void Save()
+    {
+        try { File.WriteAllText(FilePath, JsonSerializer.Serialize(this, Opts)); } catch { }
+    }
+}
+
+static class Native
+{
+    public const int WM_WINDOWPOSCHANGING = 0x0046;
+    public const uint SWP_NOZORDER = 0x0004;
+    public static readonly IntPtr HWND_BOTTOM = new(1);
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct WINDOWPOS { public IntPtr hwnd, hwndInsertAfter; public int x, y, cx, cy; public uint flags; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }
+    [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
+    public static uint LastInputTick()
+    {
+        var i = new LASTINPUTINFO { cbSize = (uint)Marshal.SizeOf<LASTINPUTINFO>() };
+        return GetLastInputInfo(ref i) ? i.dwTime : 0;
+    }
+    public static long IdleMs() => unchecked((uint)Environment.TickCount - LastInputTick());
+
+    // QUNS_BUSY=2, RUNNING_D3D_FULL_SCREEN=3, PRESENTATION_MODE=4 -> don't start the screen saver.
+    [DllImport("shell32.dll")] static extern int SHQueryUserNotificationState(out int state);
+    public static bool SomethingFullScreen()
+    {
+        try { return SHQueryUserNotificationState(out var s) == 0 && (s == 2 || s == 3 || s == 4); } catch { return false; }
+    }
+}
+
+/// <summary>Owns the one shared browser profile so every window shares the same sign-in.</summary>
+static class Web
+{
+    public static CoreWebView2Environment Env;
+    public static async Task Init()
+    {
+        var data = Path.Combine(Config.Dir, "WebData");
+        var opts = new CoreWebView2EnvironmentOptions("--autoplay-policy=no-user-gesture-required");
+        Env = await CoreWebView2Environment.CreateAsync(null, data, opts);
+    }
+
+    /// <summary>Session cookies die when the app closes; give them an expiry so the sign-in sticks.</summary>
+    public static async Task KeepSignedIn(CoreWebView2 core, IEnumerable<string> urls, int days)
+    {
+        try
+        {
+            foreach (var host in urls.Select(u => Uri.TryCreate(u, UriKind.Absolute, out var x) ? x : null)
+                                     .Where(x => x != null).Select(x => $"{x.Scheme}://{x.Host}").Distinct())
+            {
+                var cookies = await core.CookieManager.GetCookiesAsync(host);
+                foreach (var c in cookies)
+                {
+                    if (!c.IsSession) continue;
+                    c.Expires = DateTime.Now.AddDays(days);
+                    core.CookieManager.AddOrUpdateCookie(c);
+                }
+            }
+        }
+        catch { }
+    }
+}
+
+class WebForm : Form
+{
+    protected readonly WebView2 View = new() { Dock = DockStyle.Fill, DefaultBackgroundColor = Color.Black };
+    public event Action NeedsSignIn;
+    string _url;
+    readonly System.Windows.Forms.Timer _retry = new() { Interval = 30000 };
+
+    public WebForm()
+    {
+        BackColor = Color.Black;
+        Controls.Add(View);
+        _retry.Tick += (_, _) => { _retry.Stop(); Reload(); };
+    }
+
+    public async Task Open(string url, bool muted)
+    {
+        _url = url;
+        await View.EnsureCoreWebView2Async(Web.Env);
+        var core = View.CoreWebView2;
+        core.IsMuted = muted;
+        core.Settings.AreDefaultContextMenusEnabled = false;
+        core.Settings.IsStatusBarEnabled = false;
+        core.Settings.AreBrowserAcceleratorKeysEnabled = false;
+        core.NewWindowRequested += (_, e) => { e.Handled = true; try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(e.Uri) { UseShellExecute = true }); } catch { } };
+        core.NavigationCompleted += (_, e) =>
+        {
+            var src = core.Source ?? "";
+            if (e.HttpStatusCode == 401 || src.Contains("/signin", StringComparison.OrdinalIgnoreCase))
+                NeedsSignIn?.Invoke();
+            else if (!e.IsSuccess && e.WebErrorStatus != CoreWebView2WebErrorStatus.OperationCanceled)
+                _retry.Start(); // offline / server hiccup: try again in 30 s
+        };
+        OnCoreReady(core);
+        core.Navigate(url);
+    }
+
+    protected virtual void OnCoreReady(CoreWebView2 core) { }
+
+    public void Reload() { try { View.CoreWebView2?.Navigate(_url); } catch { } }
+    public void SetMuted(bool m) { if (View.CoreWebView2 != null) View.CoreWebView2.IsMuted = m; }
+}
+
+/// <summary>Borderless window that fills one monitor and always stays under every other window.</summary>
+class WallWindow : WebForm
+{
+    public WallWindow(Screen s)
+    {
+        FormBorderStyle = FormBorderStyle.None;
+        ShowInTaskbar = false;
+        StartPosition = FormStartPosition.Manual;
+        Bounds = s.Bounds;
+        Text = "JoshWall";
+    }
+    protected override CreateParams CreateParams
+    {
+        get { var cp = base.CreateParams; cp.ExStyle |= 0x00000080; /* WS_EX_TOOLWINDOW: no Alt+Tab */ return cp; }
+    }
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == Native.WM_WINDOWPOSCHANGING)
+        {
+            var p = Marshal.PtrToStructure<Native.WINDOWPOS>(m.LParam);
+            p.hwndInsertAfter = Native.HWND_BOTTOM;
+            p.flags &= ~Native.SWP_NOZORDER;
+            Marshal.StructureToPtr(p, m.LParam, false);
+        }
+        base.WndProc(ref m);
+    }
+}
+
+class SaverWindow : WebForm
+{
+    public SaverWindow(Screen s)
+    {
+        FormBorderStyle = FormBorderStyle.None;
+        ShowInTaskbar = false;
+        StartPosition = FormStartPosition.Manual;
+        Bounds = s.Bounds;
+        TopMost = true;
+        Cursor.Hide();
+        FormClosed += (_, _) => Cursor.Show();
+    }
+}
+
+class SignInWindow : WebForm
+{
+    public event Action SignedIn;
+    public SignInWindow()
+    {
+        Text = "JoshWall - sign in once";
+        Size = new Size(1000, 780);
+        StartPosition = FormStartPosition.CenterScreen;
+        Icon = App.MakeIcon();
+    }
+
+    protected override void OnCoreReady(CoreWebView2 core)
+    {
+        // Once the page leaves /signin, the session cookie is set: hand back to the app.
+        core.NavigationCompleted += async (_, e) =>
+        {
+            var src = core.Source ?? "";
+            if (e.IsSuccess && e.HttpStatusCode != 401 && src.StartsWith("http")
+                && !src.Contains("/signin", StringComparison.OrdinalIgnoreCase))
+            {
+                await Task.Delay(1500);
+                SignedIn?.Invoke();
+            }
+        };
+    }
+}
+
+class App : ApplicationContext
+{
+    Config _cfg = Config.Load();
+    readonly List<WallWindow> _walls = new();
+    readonly List<SaverWindow> _savers = new();
+    readonly NotifyIcon _tray;
+    readonly System.Windows.Forms.Timer _idle = new() { Interval = 2000 };
+    readonly System.Windows.Forms.Timer _keep = new() { Interval = 60000 };
+    SignInWindow _signIn;
+    bool _paused, _signInPrompted;
+    uint _saverStartInput;
+    ToolStripMenuItem _miPause, _miMute, _miSaver, _miStartup;
+
+    const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+
+    public App()
+    {
+        _tray = new NotifyIcon { Icon = MakeIcon(), Text = "JoshWall", Visible = true, ContextMenuStrip = BuildMenu() };
+        _tray.DoubleClick += (_, _) => ReloadAll();
+        _idle.Tick += (_, _) => IdleTick();
+        _keep.Tick += async (_, _) => await KeepSignedIn();
+        SystemEvents.DisplaySettingsChanged += (_, _) => _ = BuildWalls();
+        _ = Start();
+    }
+
+    async Task Start()
+    {
+        try { await Web.Init(); }
+        catch
+        {
+            MessageBox.Show("JoshWall needs the Microsoft Edge WebView2 Runtime (built into Windows 11). Install it from Microsoft, then start JoshWall again.", "JoshWall");
+            ExitThread(); return;
+        }
+        if (Registry.CurrentUser.OpenSubKey(RunKey)?.GetValue("JoshWall") == null) SetStartup(true); // first run: start with Windows
+        _miStartup.Checked = IsStartup();
+        await BuildWalls();
+        _idle.Start(); _keep.Start();
+    }
+
+    IEnumerable<string> AllUrls() => _cfg.Wallpapers.Append(_cfg.ScreenSaverUrl).Append(_cfg.SignInUrl);
+
+    /// <summary>Monitor 1 = main display, then the rest left to right.</summary>
+    static List<Screen> OrderedScreens() =>
+        Screen.AllScreens.OrderByDescending(s => s.Primary).ThenBy(s => s.Bounds.Left).ThenBy(s => s.Bounds.Top).ToList();
+
+    async Task BuildWalls()
+    {
+        foreach (var w in _walls) w.Close();
+        _walls.Clear();
+        if (_paused) return;
+        var screens = OrderedScreens();
+        for (int i = 0; i < screens.Count && i < _cfg.Wallpapers.Count; i++)
+        {
+            var url = _cfg.Wallpapers[i];
+            if (string.IsNullOrWhiteSpace(url)) continue;
+            var w = new WallWindow(screens[i]);
+            w.NeedsSignIn += PromptSignIn;
+            _walls.Add(w);
+            w.Show();
+            await w.Open(url, _cfg.Muted);
+        }
+    }
+
+    void PromptSignIn()
+    {
+        if (_signInPrompted || _signIn != null) return;
+        _signInPrompted = true;
+        _tray.ShowBalloonTip(5000, "JoshWall", "Sign in once and the wallpapers will remember it.", ToolTipIcon.Info);
+        OpenSignIn();
+    }
+
+    async void OpenSignIn()
+    {
+        if (_signIn != null) { _signIn.Activate(); return; }
+        _signIn = new SignInWindow();
+        _signIn.FormClosed += (_, _) => { _signIn = null; _signInPrompted = false; };
+        _signIn.SignedIn += async () =>
+        {
+            if (_signIn?.Tag != null) return;
+            if (_signIn != null) _signIn.Tag = "done";
+            await KeepSignedIn();
+            _signIn?.Close();
+            ReloadAll();
+        };
+        _signIn.Show();
+        await _signIn.Open(_cfg.SignInUrl, true);
+    }
+
+    async Task KeepSignedIn()
+    {
+        var core = _walls.FirstOrDefault(w => w.IsHandleCreated)?.Controls.OfType<WebView2>().FirstOrDefault()?.CoreWebView2
+                   ?? _signIn?.Controls.OfType<WebView2>().FirstOrDefault()?.CoreWebView2;
+        if (core != null) await Web.KeepSignedIn(core, AllUrls(), _cfg.KeepSignedInDays);
+    }
+
+    void ReloadAll() { _signInPrompted = false; foreach (var w in _walls) w.Reload(); }
+
+    // ---------- screen saver ----------
+    void IdleTick()
+    {
+        if (_savers.Count > 0)
+        {
+            if (Native.LastInputTick() != _saverStartInput) StopSaver();
+            return;
+        }
+        if (!_cfg.ScreenSaverOn || _cfg.IdleMinutes <= 0) return;
+        if (Native.IdleMs() >= _cfg.IdleMinutes * 60_000L && !Native.SomethingFullScreen()) _ = StartSaver();
+    }
+
+    async Task StartSaver()
+    {
+        if (_savers.Count > 0) return;
+        _saverStartInput = Native.LastInputTick();
+        foreach (var s in OrderedScreens())
+        {
+            var w = new SaverWindow(s);
+            w.NeedsSignIn += PromptSignIn;
+            _savers.Add(w);
+            w.Show();
+            await w.Open(_cfg.ScreenSaverUrl, true);
+        }
+        // "Start now" from the menu: ignore the click that started it.
+        await Task.Delay(800);
+        _saverStartInput = Native.LastInputTick();
+    }
+
+    void StopSaver()
+    {
+        foreach (var w in _savers) w.Close();
+        _savers.Clear();
+    }
+
+    // ---------- tray menu ----------
+    ContextMenuStrip BuildMenu()
+    {
+        var m = new ContextMenuStrip();
+        m.Items.Add("Sign in", null, (_, _) => OpenSignIn());
+        m.Items.Add("Reload wallpapers", null, (_, _) => ReloadAll());
+        m.Items.Add("Swap monitors", null, async (_, _) =>
+        {
+            if (_cfg.Wallpapers.Count >= 2) { (_cfg.Wallpapers[0], _cfg.Wallpapers[1]) = (_cfg.Wallpapers[1], _cfg.Wallpapers[0]); _cfg.Save(); await BuildWalls(); }
+        });
+        _miPause = new ToolStripMenuItem("Hide wallpapers", null, async (_, _) =>
+        {
+            _paused = !_paused; _miPause.Checked = _paused; await BuildWalls();
+        });
+        m.Items.Add(_miPause);
+        _miMute = new ToolStripMenuItem("Mute sound", null, (_, _) =>
+        {
+            _cfg.Muted = !_cfg.Muted; _miMute.Checked = _cfg.Muted; _cfg.Save();
+            foreach (var w in _walls) w.SetMuted(_cfg.Muted);
+        }) { Checked = _cfg.Muted };
+        m.Items.Add(_miMute);
+        m.Items.Add(new ToolStripSeparator());
+        m.Items.Add("Start screen saver now", null, (_, _) => _ = StartSaver());
+        _miSaver = new ToolStripMenuItem($"Screen saver after {_cfg.IdleMinutes} min", null, (_, _) =>
+        {
+            _cfg.ScreenSaverOn = !_cfg.ScreenSaverOn; _miSaver.Checked = _cfg.ScreenSaverOn; _cfg.Save();
+        }) { Checked = _cfg.ScreenSaverOn };
+        m.Items.Add(_miSaver);
+        _miStartup = new ToolStripMenuItem("Start with Windows", null, (_, _) =>
+        {
+            SetStartup(!IsStartup()); _miStartup.Checked = IsStartup();
+        });
+        m.Items.Add(_miStartup);
+        m.Items.Add("Edit pages (settings file)", null, (_, _) =>
+        {
+            try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("notepad.exe", $"\"{Config.FilePath}\"") { UseShellExecute = true }); } catch { }
+        });
+        m.Items.Add("Apply settings", null, async (_, _) =>
+        {
+            _cfg = Config.Load(); _miSaver.Text = $"Screen saver after {_cfg.IdleMinutes} min";
+            _miSaver.Checked = _cfg.ScreenSaverOn; _miMute.Checked = _cfg.Muted; await BuildWalls();
+        });
+        m.Items.Add(new ToolStripSeparator());
+        m.Items.Add("Exit", null, async (_, _) =>
+        {
+            await KeepSignedIn();
+            StopSaver(); foreach (var w in _walls) w.Close();
+            _tray.Visible = false; ExitThread();
+        });
+        return m;
+    }
+
+    static bool IsStartup() => Registry.CurrentUser.OpenSubKey(RunKey)?.GetValue("JoshWall") != null;
+    static void SetStartup(bool on)
+    {
+        using var k = Registry.CurrentUser.OpenSubKey(RunKey, true);
+        if (k == null) return;
+        if (on) k.SetValue("JoshWall", $"\"{Environment.ProcessPath}\"");
+        else k.DeleteValue("JoshWall", false);
+    }
+
+    /// <summary>Electric-blue rounded tile with a white "JW".</summary>
+    public static Icon MakeIcon()
+    {
+        var bmp = new Bitmap(32, 32);
+        using (var g = Graphics.FromImage(bmp))
+        {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+            using var path = new GraphicsPath();
+            int r = 8; var rc = new Rectangle(0, 0, 31, 31);
+            path.AddArc(rc.X, rc.Y, r, r, 180, 90); path.AddArc(rc.Right - r, rc.Y, r, r, 270, 90);
+            path.AddArc(rc.Right - r, rc.Bottom - r, r, r, 0, 90); path.AddArc(rc.X, rc.Bottom - r, r, r, 90, 90);
+            path.CloseFigure();
+            using var brush = new LinearGradientBrush(rc, Color.FromArgb(0x1E, 0x5B, 0xFF), Color.FromArgb(0x2F, 0x9B, 0xFF), 45f);
+            g.FillPath(brush, path);
+            using var f = new Font("Segoe UI", 12f, FontStyle.Bold, GraphicsUnit.Pixel);
+            var sz = g.MeasureString("JW", f);
+            g.DrawString("JW", f, Brushes.White, (32 - sz.Width) / 2, (32 - sz.Height) / 2);
+        }
+        return Icon.FromHandle(bmp.GetHicon());
+    }
+}
+
+static class Program
+{
+    [STAThread]
+    static void Main()
+    {
+        using var single = new Mutex(true, "JoshWall.SingleInstance", out bool first);
+        if (!first) return;
+        ApplicationConfiguration.Initialize();
+        Application.Run(new App());
+    }
+}

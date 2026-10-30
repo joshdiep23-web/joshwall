@@ -148,8 +148,10 @@ class WebForm : Form
 /// <summary>Borderless window that fills one monitor and always stays under every other window.</summary>
 class WallWindow : WebForm
 {
+    readonly Screen _screen;
     public WallWindow(Screen s)
     {
+        _screen = s;
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.Manual;
@@ -160,6 +162,14 @@ class WallWindow : WebForm
     {
         get { var cp = base.CreateParams; cp.ExStyle |= 0x00000080; /* WS_EX_TOOLWINDOW: no Alt+Tab */ return cp; }
     }
+    // Win+D, "Show desktop" or another app can minimize us: pop straight back to full screen.
+    protected override void OnResize(EventArgs e)
+    {
+        base.OnResize(e);
+        if (WindowState == FormWindowState.Minimized)
+            BeginInvoke(async () => { await Task.Delay(1500); if (!IsDisposed) { WindowState = FormWindowState.Normal; Bounds = _screen.Bounds; } });
+    }
+
     protected override void WndProc(ref Message m)
     {
         if (m.Msg == Native.WM_WINDOWPOSCHANGING)

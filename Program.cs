@@ -410,9 +410,11 @@ class App : ApplicationContext
             for (int k = 1; k <= pieces.Count; k++)
             {
                 var c = pieces[((at < 0 ? -1 : at) + k + pieces.Count) % pieces.Count];
+                // A site known to be signed out is left out, so a monitor never races through sign-in pages (Codex PR #2).
+                if (Uri.TryCreate(c, UriKind.Absolute, out var cu) && _askedHosts.Contains(cu.Host)) continue;
                 if (!others.Contains(c) && !string.Equals(c, w.Url, StringComparison.OrdinalIgnoreCase)) { next = c; break; }
             }
-            if (next == null) { w.Since = DateTime.Now; return; } // fewer pieces than monitors
+            if (next == null) { w.Since = DateTime.Now; return; } // fewer pieces than monitors, or the rest are signed out: stay put
             w.Go(next);
         }
     }
@@ -429,7 +431,7 @@ class App : ApplicationContext
         if (!Showcasing) { PromptSignIn(asked); return; }
         Uri.TryCreate(asked, UriKind.Absolute, out var u);
         var host = u?.Host ?? "";
-        if (_signIn != null || _askedHosts.Contains(host)) { w.BeginInvoke(() => { if (!w.IsDisposed) Advance(w, Pieces()); }); return; }
+        if (_signIn != null || _askedHosts.Contains(host)) { _askedHosts.Add(host); w.BeginInvoke(() => { if (!w.IsDisposed) Advance(w, Pieces()); }); return; }
         if (host.Equals("joshmaps.com", StringComparison.OrdinalIgnoreCase))
         {
             if (!_mapsTold)
@@ -458,17 +460,18 @@ class App : ApplicationContext
         if (_signIn != null) { _signIn.Activate(); return; }
         _signIn = new SignInWindow();
         _signIn.FormClosed += (_, _) => { _signIn = null; _signInPrompted = false; };
+        var start = string.IsNullOrWhiteSpace(url) ? _cfg.SignInUrl : url;
         _signIn.SignedIn += async () =>
         {
             if (_signIn?.Tag != null) return;
             if (_signIn != null) _signIn.Tag = "done";
+            if (Uri.TryCreate(start, UriKind.Absolute, out var done)) _askedHosts.Remove(done.Host); // signed in: back in the rotation
             await KeepSignedIn();
             _signIn?.Close();
             ReloadAll();
         };
         // Open the page that asked, so its own site's sign-in is the one he does (Assets, Home, JoshMaps...); the menu's
         // plain Sign in opens SOFA's and lets every site ask again.
-        var start = string.IsNullOrWhiteSpace(url) ? _cfg.SignInUrl : url;
         if (string.IsNullOrWhiteSpace(url)) _askedHosts.Clear();
         if (Uri.TryCreate(start, UriKind.Absolute, out var su)) _signIn.Text = "JoshWall - sign in to " + su.Host;
         _signIn.Show();

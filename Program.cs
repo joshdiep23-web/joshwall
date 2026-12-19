@@ -375,7 +375,7 @@ class App : ApplicationContext
         await Updater.CheckAndApply(false);
     }
 
-    IEnumerable<string> AllUrls() => _cfg.Wallpapers.Concat(_cfg.Showcase ?? new()).Append(_cfg.ScreenSaverUrl).Append(_cfg.SignInUrl);
+    IEnumerable<string> AllUrls() => _cfg.Wallpapers.Concat(_cfg.Showcase ?? new()).Append(_cfg.ScreenSaverUrl).Append(_cfg.SignInUrl).Append(_cfg.SplitPinnedUrl ?? "");
 
     List<string> Pieces() => (_cfg.Showcase ?? new()).Where(u => !string.IsNullOrWhiteSpace(u)).ToList();
     bool Showcasing => _cfg.ShowcaseOn && Pieces().Count > 0;
@@ -392,6 +392,14 @@ class App : ApplicationContext
         var screens = OrderedScreens();
         var pieces = Pieces();
         int n = Showcasing ? screens.Count : Math.Min(screens.Count, _cfg.Wallpapers.Count);
+        // With a split screen showing the pinned page, no monitor starts on that page as well (Codex PR #4).
+        bool anySplit = Showcasing && _cfg.SplitWide && !string.IsNullOrWhiteSpace(_cfg.SplitPinnedUrl)
+            && screens.Any(sc => sc.Bounds.Width >= sc.Bounds.Height * 2.1);
+        if (anySplit)
+        {
+            var rest = pieces.Where(u => !string.Equals(u, _cfg.SplitPinnedUrl, StringComparison.OrdinalIgnoreCase)).ToList();
+            if (rest.Count > 0) pieces = rest;
+        }
         for (int i = 0; i < n; i++)
         {
             // Showcase: each monitor starts on a different piece, and they switch half a turn apart.
@@ -410,8 +418,6 @@ class App : ApplicationContext
                 pin.Show();
                 await pin.Open(_cfg.SplitPinnedUrl, _cfg.Muted);
                 area = new Rectangle(b.Left, b.Top, b.Width - pw, b.Height);
-                if (string.Equals(url, _cfg.SplitPinnedUrl, StringComparison.OrdinalIgnoreCase))
-                    url = pieces.FirstOrDefault(u => !string.Equals(u, _cfg.SplitPinnedUrl, StringComparison.OrdinalIgnoreCase)) ?? url;
             }
             var w = new WallWindow(screens[i], area);
             w.Since = DateTime.Now.AddSeconds(-i * Math.Max(1, _cfg.ShowcaseMinutes) * 30);

@@ -420,18 +420,28 @@ class App : ApplicationContext
     bool _mapsTold;
     /// <summary>A showcase piece that wants a Google sign-in (JoshMaps) never pops a window by itself: it is skipped and
     /// he is told once where to sign in. Everything else asks for the SOFA sign-in as before.</summary>
+    // Each app has its own sign-in (SOFA, Assets, the Access apps, JoshMaps' Google). In the showcase each site asks once per run;
+    // after that a page still signed out is skipped, never asked again (12/19/26: the old window always opened SOFA's sign-in,
+    // so a signed-out Assets or Home page asked again after every sign-in, round and round).
+    readonly HashSet<string> _askedHosts = new(StringComparer.OrdinalIgnoreCase);
     void WallNeedsSignIn(WallWindow w, string asked)
     {
-        if (Showcasing && Uri.TryCreate(asked, UriKind.Absolute, out var u) && u.Host.Equals("joshmaps.com", StringComparison.OrdinalIgnoreCase))
+        if (!Showcasing) { PromptSignIn(asked); return; }
+        Uri.TryCreate(asked, UriKind.Absolute, out var u);
+        var host = u?.Host ?? "";
+        if (_signIn != null || _askedHosts.Contains(host)) { w.BeginInvoke(() => { if (!w.IsDisposed) Advance(w, Pieces()); }); return; }
+        if (host.Equals("joshmaps.com", StringComparison.OrdinalIgnoreCase))
         {
             if (!_mapsTold)
             {
                 _mapsTold = true;
                 _tray.ShowBalloonTip(8000, "JoshWall", "The 3D accounts map needs one Google sign-in: JW menu > Sign in to JoshMaps.", ToolTipIcon.Info);
             }
-            if (_signIn == null) w.BeginInvoke(() => { if (!w.IsDisposed) Advance(w, Pieces()); });
+            _askedHosts.Add(host);
+            w.BeginInvoke(() => { if (!w.IsDisposed) Advance(w, Pieces()); });
             return;
         }
+        _askedHosts.Add(host);
         PromptSignIn(asked);
     }
 
@@ -456,10 +466,12 @@ class App : ApplicationContext
             _signIn?.Close();
             ReloadAll();
         };
+        // Open the page that asked, so its own site's sign-in is the one he does (Assets, Home, JoshMaps...); the menu's
+        // plain Sign in opens SOFA's and lets every site ask again.
+        var start = string.IsNullOrWhiteSpace(url) ? _cfg.SignInUrl : url;
+        if (string.IsNullOrWhiteSpace(url)) _askedHosts.Clear();
+        if (Uri.TryCreate(start, UriKind.Absolute, out var su)) _signIn.Text = "JoshWall - sign in to " + su.Host;
         _signIn.Show();
-        // JoshMaps signs in with Google, the rest with the SOFA sign-in: open the page that asked.
-        var start = url != null && Uri.TryCreate(url, UriKind.Absolute, out var u) && u.Host.Equals("joshmaps.com", StringComparison.OrdinalIgnoreCase)
-            ? url : _cfg.SignInUrl;
         await _signIn.Open(start, true);
     }
 
@@ -512,7 +524,7 @@ class App : ApplicationContext
     {
         var m = new ContextMenuStrip();
         m.Items.Add("Sign in", null, (_, _) => OpenSignIn());
-        m.Items.Add("Sign in to JoshMaps (Google)", null, (_, _) => OpenSignIn("https://joshmaps.com/3d?view=accounts&tv=1"));
+        m.Items.Add("Sign in to JoshMaps (Google)", null, (_, _) => { _askedHosts.Remove("joshmaps.com"); OpenSignIn("https://joshmaps.com/3d?view=accounts&tv=1"); });
         _miShow = new ToolStripMenuItem("Showcase our best work", null, async (_, _) =>
         {
             _cfg.ShowcaseOn = !_cfg.ShowcaseOn; _miShow.Checked = _cfg.ShowcaseOn; _cfg.Save(); await BuildWalls();

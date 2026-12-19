@@ -23,6 +23,20 @@ public class Config
     public bool Muted { get; set; } = true;
     public int KeepSignedInDays { get; set; } = 30;
 
+    // Showcase (Josh 12/19/26: "I want to highlight our best work on the wallpaper"): every monitor rotates through these
+    // pages, one at a time, each monitor on a different one. Off = the fixed Wallpapers list above.
+    public bool ShowcaseOn { get; set; } = true;
+    public int ShowcaseMinutes { get; set; } = 3;
+    public List<string> Showcase { get; set; } = new()
+    {
+        "https://sofa.joshtools.com/sump-monster/#autoplay",       // Sump Monster
+        "https://assets.joshtools.com/river",                      // the lazy river float
+        "https://home.joshtools.com/#team",                        // Penguin House
+        "https://joshmaps.com/3d?view=accounts&tv=1",              // 3D accounts map
+        "https://home.joshtools.com/?screensaver",                 // The World Crawl
+        "https://projects.joshtools.com/snhd",                     // Arena
+    };
+
     static readonly JsonSerializerOptions Opts = new() { WriteIndented = true };
     public static string Dir => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "JoshWall");
     public static string FilePath => Path.Combine(Dir, "settings.json");
@@ -106,8 +120,27 @@ static class Web
 class WebForm : Form
 {
     protected readonly WebView2 View = new() { Dock = DockStyle.Fill, DefaultBackgroundColor = Color.Black };
-    public event Action NeedsSignIn;
+    public event Action<string> NeedsSignIn;
     string _url;
+    public string Url => _url;
+    public DateTime Since = DateTime.Now;
+
+    /// <summary>A sign-in page: ours (/signin, 401), Google's (JoshMaps) or Cloudflare Access's.</summary>
+    public static bool IsSignInPage(string src, int status)
+    {
+        if (status == 401 || (src ?? "").Contains("/signin", StringComparison.OrdinalIgnoreCase)) return true;
+        if (!Uri.TryCreate(src, UriKind.Absolute, out var u)) return false;
+        return u.Host.Equals("accounts.google.com", StringComparison.OrdinalIgnoreCase)
+            || u.Host.EndsWith(".cloudflareaccess.com", StringComparison.OrdinalIgnoreCase);
+    }
+    public bool OnSignIn => IsSignInPage(View.CoreWebView2?.Source, 0);
+
+    /// <summary>Showcase: move this window to another page (the same window, so nothing new stays in memory).</summary>
+    public void Go(string url)
+    {
+        _url = url; _sawSignIn = false; Since = DateTime.Now; _retry.Stop();
+        try { View.CoreWebView2?.Navigate(url); } catch { }
+    }
     readonly System.Windows.Forms.Timer _retry = new() { Interval = 30000 };
 
     public WebForm()
@@ -130,10 +163,10 @@ class WebForm : Form
         core.NavigationCompleted += async (_, e) =>
         {
             var src = core.Source ?? "";
-            if (e.HttpStatusCode == 401 || src.Contains("/signin", StringComparison.OrdinalIgnoreCase))
+            if (IsSignInPage(src, e.HttpStatusCode))
             {
                 _sawSignIn = true;
-                NeedsSignIn?.Invoke();
+                NeedsSignIn?.Invoke(_url);
             }
             else if (!e.IsSuccess && e.WebErrorStatus != CoreWebView2WebErrorStatus.OperationCanceled)
                 _retry.Start(); // offline / server hiccup: try again in 30 s
@@ -262,8 +295,7 @@ class SignInWindow : WebForm
         core.NavigationCompleted += async (_, e) =>
         {
             var src = core.Source ?? "";
-            if (e.IsSuccess && e.HttpStatusCode != 401 && src.StartsWith("http")
-                && !src.Contains("/signin", StringComparison.OrdinalIgnoreCase))
+            if (e.IsSuccess && src.StartsWith("http") && !IsSignInPage(src, e.HttpStatusCode))
             {
                 await Task.Delay(1500);
                 SignedIn?.Invoke();
@@ -281,10 +313,12 @@ class App : ApplicationContext
     readonly System.Windows.Forms.Timer _idle = new() { Interval = 2000 };
     readonly System.Windows.Forms.Timer _keep = new() { Interval = 60000 };
     readonly System.Windows.Forms.Timer _updates = new() { Interval = 6 * 3600 * 1000 };
+    readonly System.Windows.Forms.Timer _show = new() { Interval = 15000 };
+    readonly Random _rnd = new();
     SignInWindow _signIn;
     bool _paused, _signInPrompted;
     uint _saverStartInput;
-    ToolStripMenuItem _miPause, _miMute, _miSaver, _miStartup;
+    ToolStripMenuItem _miPause, _miMute, _miSaver, _miStartup, _miShow;
 
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
 
@@ -294,6 +328,7 @@ class App : ApplicationContext
         _tray.DoubleClick += (_, _) => ReloadAll();
         _idle.Tick += (_, _) => IdleTick();
         _keep.Tick += async (_, _) => await KeepSignedIn();
+        _show.Tick += (_, _) => ShowcaseTick(false);
         SystemEvents.DisplaySettingsChanged += (_, _) => _ = BuildWalls();
         _ = Start();
     }
@@ -311,14 +346,17 @@ class App : ApplicationContext
         if (run == null || !run.Contains(Environment.ProcessPath ?? "", StringComparison.OrdinalIgnoreCase)) SetStartup(true);
         _miStartup.Checked = IsStartup();
         await BuildWalls();
-        _idle.Start(); _keep.Start();
+        _idle.Start(); _keep.Start(); _show.Start();
         _updates.Tick += async (_, _) => await Updater.CheckAndApply(false);
         _updates.Start();
         await Task.Delay(20000);
         await Updater.CheckAndApply(false);
     }
 
-    IEnumerable<string> AllUrls() => _cfg.Wallpapers.Append(_cfg.ScreenSaverUrl).Append(_cfg.SignInUrl);
+    IEnumerable<string> AllUrls() => _cfg.Wallpapers.Concat(_cfg.Showcase ?? new()).Append(_cfg.ScreenSaverUrl).Append(_cfg.SignInUrl);
+
+    List<string> Pieces() => (_cfg.Showcase ?? new()).Where(u => !string.IsNullOrWhiteSpace(u)).ToList();
+    bool Showcasing => _cfg.ShowcaseOn && Pieces().Count > 0;
 
     /// <summary>Monitor 1 = main display, then the rest left to right.</summary>
     static List<Screen> OrderedScreens() =>
@@ -330,27 +368,82 @@ class App : ApplicationContext
         _walls.Clear();
         if (_paused) return;
         var screens = OrderedScreens();
-        for (int i = 0; i < screens.Count && i < _cfg.Wallpapers.Count; i++)
+        var pieces = Pieces();
+        int n = Showcasing ? screens.Count : Math.Min(screens.Count, _cfg.Wallpapers.Count);
+        for (int i = 0; i < n; i++)
         {
-            var url = _cfg.Wallpapers[i];
+            // Showcase: each monitor starts on a different piece, and they switch half a turn apart.
+            var url = Showcasing ? pieces[i % pieces.Count] : _cfg.Wallpapers[i];
             if (string.IsNullOrWhiteSpace(url)) continue;
             var w = new WallWindow(screens[i]);
-            w.NeedsSignIn += PromptSignIn;
+            w.Since = DateTime.Now.AddSeconds(-i * Math.Max(1, _cfg.ShowcaseMinutes) * 30);
+            w.NeedsSignIn += asked => WallNeedsSignIn(w, asked);
             _walls.Add(w);
             w.Show();
             await w.Open(url, _cfg.Muted);
         }
     }
 
-    void PromptSignIn()
+    // ---------- showcase ----------
+    /// <summary>Every monitor whose piece has had its minutes moves on to the next one nobody else is showing.
+    /// A monitor the mouse is on, used in the last 2 minutes, waits (he may be playing Sump Monster).</summary>
+    void ShowcaseTick(bool now)
+    {
+        if (!Showcasing || _paused || _savers.Count > 0 || _signIn != null) return;
+        var pieces = Pieces();
+        var mins = Math.Max(1, _cfg.ShowcaseMinutes);
+        foreach (var w in _walls.ToList())
+        {
+            if (w.IsDisposed) continue;
+            if (!now && (DateTime.Now - w.Since).TotalMinutes < mins) continue;
+            if (!now && w.Bounds.Contains(Cursor.Position) && Native.IdleMs() < 120_000) continue;
+            Advance(w, pieces);
+        }
+    }
+
+    void Advance(WallWindow w, List<string> pieces)
+    {
+        {
+            var others = _walls.Where(o => o != w).Select(o => o.Url).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            int at = pieces.FindIndex(u => string.Equals(u, w.Url, StringComparison.OrdinalIgnoreCase));
+            string next = null;
+            for (int k = 1; k <= pieces.Count; k++)
+            {
+                var c = pieces[((at < 0 ? -1 : at) + k + pieces.Count) % pieces.Count];
+                if (!others.Contains(c) && !string.Equals(c, w.Url, StringComparison.OrdinalIgnoreCase)) { next = c; break; }
+            }
+            if (next == null) { w.Since = DateTime.Now; return; } // fewer pieces than monitors
+            w.Go(next);
+        }
+    }
+
+    bool _mapsTold;
+    /// <summary>A showcase piece that wants a Google sign-in (JoshMaps) never pops a window by itself: it is skipped and
+    /// he is told once where to sign in. Everything else asks for the SOFA sign-in as before.</summary>
+    void WallNeedsSignIn(WallWindow w, string asked)
+    {
+        if (Showcasing && Uri.TryCreate(asked, UriKind.Absolute, out var u) && u.Host.Equals("joshmaps.com", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!_mapsTold)
+            {
+                _mapsTold = true;
+                _tray.ShowBalloonTip(8000, "JoshWall", "The 3D accounts map needs one Google sign-in: JW menu > Sign in to JoshMaps.", ToolTipIcon.Info);
+            }
+            if (_signIn == null) w.BeginInvoke(() => { if (!w.IsDisposed) Advance(w, Pieces()); });
+            return;
+        }
+        PromptSignIn(asked);
+    }
+
+    void PromptSignIn(string url)
     {
         if (_signInPrompted || _signIn != null) return;
         _signInPrompted = true;
         _tray.ShowBalloonTip(5000, "JoshWall", "Sign in once and the wallpapers will remember it.", ToolTipIcon.Info);
-        OpenSignIn();
+        OpenSignIn(url);
     }
 
-    async void OpenSignIn()
+    async void OpenSignIn(string url = null)
     {
         if (_signIn != null) { _signIn.Activate(); return; }
         _signIn = new SignInWindow();
@@ -364,7 +457,10 @@ class App : ApplicationContext
             ReloadAll();
         };
         _signIn.Show();
-        await _signIn.Open(_cfg.SignInUrl, true);
+        // JoshMaps signs in with Google, the rest with the SOFA sign-in: open the page that asked.
+        var start = url != null && Uri.TryCreate(url, UriKind.Absolute, out var u) && u.Host.Equals("joshmaps.com", StringComparison.OrdinalIgnoreCase)
+            ? url : _cfg.SignInUrl;
+        await _signIn.Open(start, true);
     }
 
     async Task KeepSignedIn()
@@ -416,6 +512,13 @@ class App : ApplicationContext
     {
         var m = new ContextMenuStrip();
         m.Items.Add("Sign in", null, (_, _) => OpenSignIn());
+        m.Items.Add("Sign in to JoshMaps (Google)", null, (_, _) => OpenSignIn("https://joshmaps.com/3d?view=accounts&tv=1"));
+        _miShow = new ToolStripMenuItem("Showcase our best work", null, async (_, _) =>
+        {
+            _cfg.ShowcaseOn = !_cfg.ShowcaseOn; _miShow.Checked = _cfg.ShowcaseOn; _cfg.Save(); await BuildWalls();
+        }) { Checked = _cfg.ShowcaseOn };
+        m.Items.Add(_miShow);
+        m.Items.Add("Next piece", null, (_, _) => ShowcaseTick(true));
         m.Items.Add("Reload wallpapers", null, (_, _) => ReloadAll());
         m.Items.Add("Swap monitors", null, async (_, _) =>
         {
@@ -453,7 +556,7 @@ class App : ApplicationContext
         m.Items.Add("Apply settings", null, async (_, _) =>
         {
             _cfg = Config.Load(); _miSaver.Text = $"Screen saver after {_cfg.IdleMinutes} min";
-            _miSaver.Checked = _cfg.ScreenSaverOn; _miMute.Checked = _cfg.Muted; await BuildWalls();
+            _miSaver.Checked = _cfg.ScreenSaverOn; _miMute.Checked = _cfg.Muted; _miShow.Checked = _cfg.ShowcaseOn; await BuildWalls();
         });
         m.Items.Add(new ToolStripSeparator());
         m.Items.Add("Exit", null, async (_, _) =>

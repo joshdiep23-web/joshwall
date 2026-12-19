@@ -486,13 +486,15 @@ class App : ApplicationContext
         _signIn = new SignInWindow();
         _signIn.FormClosed += (_, _) => { _signIn = null; _signInPrompted = false; if (Showcasing) { var t = new System.Windows.Forms.Timer { Interval = 800 }; t.Tick += (_, _) => { t.Stop(); t.Dispose(); NextWaiting(); }; t.Start(); } };
         var start = string.IsNullOrWhiteSpace(url) ? _cfg.SignInUrl : url;
+        var win = _signIn;
         _signIn.SignedIn += async () =>
         {
-            if (_signIn?.Tag != null) return;
-            if (_signIn != null) _signIn.Tag = "done";
+            // Only this window's own completion counts: a late callback from a closed window never closes the next one (Codex PR #2).
+            if (win != _signIn || win.IsDisposed || win.Tag != null) return;
+            win.Tag = "done";
             if (Uri.TryCreate(start, UriKind.Absolute, out var done)) _askedHosts.Remove(done.Host); // signed in: back in the rotation
             await KeepSignedIn();
-            _signIn?.Close();
+            if (!win.IsDisposed) win.Close();
             ReloadAll();
         };
         // Open the page that asked, so its own site's sign-in is the one he does (Assets, Home, JoshMaps...); the menu's

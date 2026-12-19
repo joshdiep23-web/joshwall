@@ -77,6 +77,21 @@ static class Native
     }
     public static long IdleMs() => unchecked((uint)Environment.TickCount - LastInputTick());
 
+    [StructLayout(LayoutKind.Sequential)] struct POINT { public int X, Y; }
+    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(POINT p);
+    [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
+    /// <summary>True when the mouse is over this window itself (not over another app's window on the same monitor).</summary>
+    public static bool PointerOver(Form f)
+    {
+        try
+        {
+            var c = Cursor.Position;
+            var h = WindowFromPoint(new POINT { X = c.X, Y = c.Y });
+            return h != IntPtr.Zero && GetAncestor(h, 2 /* GA_ROOT */) == f.Handle;
+        }
+        catch { return false; }
+    }
+
     // QUNS_BUSY=2, RUNNING_D3D_FULL_SCREEN=3, PRESENTATION_MODE=4 -> don't start the screen saver.
     [DllImport("shell32.dll")] static extern int SHQueryUserNotificationState(out int state);
     public static bool SomethingFullScreen()
@@ -396,7 +411,9 @@ class App : ApplicationContext
         {
             if (w.IsDisposed) continue;
             if (!now && (DateTime.Now - w.Since).TotalMinutes < mins) continue;
-            if (!now && w.Bounds.Contains(Cursor.Position) && Native.IdleMs() < 120_000) continue;
+            // Hold only while he is using the wallpaper itself (playing Sump Monster): the mouse on the main screen over
+            // Outlook or Chrome kept that screen on one piece all day (Josh 12/19/26 1:32 PM).
+            if (!now && Native.PointerOver(w) && Native.IdleMs() < 120_000) continue;
             Advance(w, pieces);
         }
     }

@@ -27,6 +27,11 @@ public class Config
     // pages, one at a time, each monitor on a different one. Off = the fixed Wallpapers list above.
     public bool ShowcaseOn { get; set; } = true;
     public int ShowcaseMinutes { get; set; } = 3;
+    // A wide monitor (2.1:1 or wider, his 3440 ultrawide) is split (Josh 12/19/26 1:50 PM: "I want the river to be on the main
+    // screen split with another showcase since the screen is so big"): the rotation on the left, SplitPinnedUrl kept on the right.
+    public bool SplitWide { get; set; } = true;
+    public double SplitPinnedShare { get; set; } = 0.4;
+    public string SplitPinnedUrl { get; set; } = "https://assets.joshtools.com/river";
     public List<string> Showcase { get; set; } = new()
     {
         "https://sofa.joshtools.com/sump-monster/#autoplay",       // Sump Monster
@@ -243,14 +248,16 @@ class WebForm : Form
 /// <summary>Borderless window that fills one monitor and always stays under every other window.</summary>
 class WallWindow : WebForm
 {
-    readonly Screen _screen;
-    public WallWindow(Screen s)
+    readonly Rectangle _area;
+    /// <summary>Kept on one page (the river half of a split screen): the showcase never moves it.</summary>
+    public bool Pinned;
+    public WallWindow(Screen s, Rectangle? area = null)
     {
-        _screen = s;
+        _area = area ?? s.Bounds;
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.Manual;
-        Bounds = s.Bounds;
+        Bounds = _area;
         Text = "JoshWall";
     }
     protected override CreateParams CreateParams
@@ -262,7 +269,7 @@ class WallWindow : WebForm
     {
         base.OnResize(e);
         if (WindowState == FormWindowState.Minimized)
-            BeginInvoke(async () => { await Task.Delay(1500); if (!IsDisposed) { WindowState = FormWindowState.Normal; Bounds = _screen.Bounds; } });
+            BeginInvoke(async () => { await Task.Delay(1500); if (!IsDisposed) { WindowState = FormWindowState.Normal; Bounds = _area; } });
     }
 
     protected override void WndProc(ref Message m)
@@ -390,7 +397,23 @@ class App : ApplicationContext
             // Showcase: each monitor starts on a different piece, and they switch half a turn apart.
             var url = Showcasing ? pieces[i % pieces.Count] : _cfg.Wallpapers[i];
             if (string.IsNullOrWhiteSpace(url)) continue;
-            var w = new WallWindow(screens[i]);
+            Rectangle? area = null;
+            var b = screens[i].Bounds;
+            if (Showcasing && _cfg.SplitWide && !string.IsNullOrWhiteSpace(_cfg.SplitPinnedUrl) && b.Width >= b.Height * 2.1)
+            {
+                // Wide screen: the pinned page on the right, the rotation on the left.
+                var share = Math.Clamp(_cfg.SplitPinnedShare, 0.2, 0.8);
+                int pw = (int)Math.Round(b.Width * share);
+                var pin = new WallWindow(screens[i], new Rectangle(b.Right - pw, b.Top, pw, b.Height)) { Pinned = true };
+                pin.NeedsSignIn += asked => WallNeedsSignIn(pin, asked);
+                _walls.Add(pin);
+                pin.Show();
+                await pin.Open(_cfg.SplitPinnedUrl, _cfg.Muted);
+                area = new Rectangle(b.Left, b.Top, b.Width - pw, b.Height);
+                if (string.Equals(url, _cfg.SplitPinnedUrl, StringComparison.OrdinalIgnoreCase))
+                    url = pieces.FirstOrDefault(u => !string.Equals(u, _cfg.SplitPinnedUrl, StringComparison.OrdinalIgnoreCase)) ?? url;
+            }
+            var w = new WallWindow(screens[i], area);
             w.Since = DateTime.Now.AddSeconds(-i * Math.Max(1, _cfg.ShowcaseMinutes) * 30);
             w.NeedsSignIn += asked => WallNeedsSignIn(w, asked);
             _walls.Add(w);
@@ -409,7 +432,7 @@ class App : ApplicationContext
         var mins = Math.Max(1, _cfg.ShowcaseMinutes);
         foreach (var w in _walls.ToList())
         {
-            if (w.IsDisposed) continue;
+            if (w.IsDisposed || w.Pinned) continue;
             if (!now && (DateTime.Now - w.Since).TotalMinutes < mins) continue;
             // Hold only while he is using the wallpaper itself (playing Sump Monster): the mouse on the main screen over
             // Outlook or Chrome kept that screen on one piece all day (Josh 12/19/26 1:32 PM).
@@ -420,6 +443,7 @@ class App : ApplicationContext
 
     void Advance(WallWindow w, List<string> pieces)
     {
+        if (w.Pinned) return; // the split screen's pinned page stays put
         {
             var others = _walls.Where(o => o != w).Select(o => o.Url).ToHashSet(StringComparer.OrdinalIgnoreCase);
             int at = pieces.FindIndex(u => string.Equals(u, w.Url, StringComparison.OrdinalIgnoreCase));

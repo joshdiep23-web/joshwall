@@ -615,7 +615,12 @@ class App : ApplicationContext
     void SaverApply()
     {
         var pieces = SaverPieces();
-        if (pieces.Count == 0) return; // nothing left that is signed in: leave the screens as they are
+        if (pieces.Count == 0)
+        {
+            // Nothing left that is signed in: blank screens, never a sign-in page left up (Codex PR #6).
+            foreach (var w in _savers) if (!w.IsDisposed && w.Url != "about:blank") w.Go("about:blank");
+            return;
+        }
         for (int j = 0; j < _savers.Count; j++)
         {
             var w = _savers[j];

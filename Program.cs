@@ -30,6 +30,9 @@ public class Config
     // A wide monitor (2.1:1 or wider, his 3440 ultrawide) is split (Josh 12/19/26 1:50 PM: "I want the river to be on the main
     // screen split with another showcase since the screen is so big"): the rotation on the left, SplitPinnedUrl kept on the right.
     public bool SplitWide { get; set; } = true;
+    // Josh 12/19/26 2:02 PM: "Main screen can rotate on both sides too". "rotate" = both halves rotate (river is just one of the
+    // pieces); "pin" = SplitPinnedUrl stays on the right as in v1.0.9.
+    public string SplitMode { get; set; } = "rotate";
     public double SplitPinnedShare { get; set; } = 0.4;
     public string SplitPinnedUrl { get; set; } = "https://assets.joshtools.com/river";
     public List<string> Showcase { get; set; } = new()
@@ -334,7 +337,7 @@ class App : ApplicationContext
     readonly NotifyIcon _tray;
     readonly System.Windows.Forms.Timer _idle = new() { Interval = 2000 };
     readonly System.Windows.Forms.Timer _keep = new() { Interval = 60000 };
-    readonly System.Windows.Forms.Timer _updates = new() { Interval = 6 * 3600 * 1000 };
+    readonly System.Windows.Forms.Timer _updates = new() { Interval = 15 * 60 * 1000 }; // Josh 12/19/26: "push updates automatically"; was 6 h
     readonly System.Windows.Forms.Timer _show = new() { Interval = 15000 };
     readonly Random _rnd = new();
     SignInWindow _signIn;
@@ -393,7 +396,8 @@ class App : ApplicationContext
         var pieces = Pieces();
         int n = Showcasing ? screens.Count : Math.Min(screens.Count, _cfg.Wallpapers.Count);
         // With a split screen showing the pinned page, no monitor starts on that page as well (Codex PR #4).
-        bool anySplit = Showcasing && _cfg.SplitWide && !string.IsNullOrWhiteSpace(_cfg.SplitPinnedUrl)
+        bool pinMode = string.Equals(_cfg.SplitMode, "pin", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(_cfg.SplitPinnedUrl);
+        bool anySplit = Showcasing && _cfg.SplitWide && pinMode
             && screens.Any(sc => sc.Bounds.Width >= sc.Bounds.Height * 2.1);
         if (anySplit)
         {
@@ -407,7 +411,22 @@ class App : ApplicationContext
             if (string.IsNullOrWhiteSpace(url)) continue;
             Rectangle? area = null;
             var b = screens[i].Bounds;
-            if (Showcasing && _cfg.SplitWide && !string.IsNullOrWhiteSpace(_cfg.SplitPinnedUrl) && b.Width >= b.Height * 2.1)
+            if (Showcasing && _cfg.SplitWide && !pinMode && b.Width >= b.Height * 2.1)
+            {
+                // Wide screen, both halves rotate: the right half is its own wall showing the next piece.
+                int half = b.Width / 2;
+                var rp = pieces.Count > 1 ? pieces[(i + n) % pieces.Count] : url;
+                if (string.Equals(rp, url, StringComparison.OrdinalIgnoreCase) && pieces.Count > 1)
+                    rp = pieces[(pieces.IndexOf(url) + 1) % pieces.Count];
+                var right = new WallWindow(screens[i], new Rectangle(b.Left + half, b.Top, b.Width - half, b.Height));
+                right.Since = DateTime.Now.AddSeconds(-(i + n) * Math.Max(1, _cfg.ShowcaseMinutes) * 30 / 2.0);
+                right.NeedsSignIn += asked => WallNeedsSignIn(right, asked);
+                _walls.Add(right);
+                right.Show();
+                await right.Open(rp, _cfg.Muted);
+                area = new Rectangle(b.Left, b.Top, half, b.Height);
+            }
+            else if (Showcasing && _cfg.SplitWide && pinMode && b.Width >= b.Height * 2.1)
             {
                 // Wide screen: the pinned page on the right, the rotation on the left.
                 var share = Math.Clamp(_cfg.SplitPinnedShare, 0.2, 0.8);
@@ -461,7 +480,18 @@ class App : ApplicationContext
                 if (Uri.TryCreate(c, UriKind.Absolute, out var cu) && _askedHosts.Contains(cu.Host)) continue;
                 if (!others.Contains(c) && !string.Equals(c, w.Url, StringComparison.OrdinalIgnoreCase)) { next = c; break; }
             }
-            if (next == null) { w.Since = DateTime.Now; return; } // fewer pieces than monitors, or the rest are signed out: stay put
+            if (next == null && pieces.Count > 1)
+            {
+                // Every other piece is already on another wall (short list, split screen): rather than freeze, step to the
+                // next signed-in piece even if another wall shows it too (Codex PR #5).
+                for (int k = 1; k < pieces.Count && next == null; k++)
+                {
+                    var c = pieces[((at < 0 ? -1 : at) + k + pieces.Count) % pieces.Count];
+                    if (Uri.TryCreate(c, UriKind.Absolute, out var cu2) && _askedHosts.Contains(cu2.Host)) continue;
+                    if (!string.Equals(c, w.Url, StringComparison.OrdinalIgnoreCase)) next = c;
+                }
+            }
+            if (next == null) { w.Since = DateTime.Now; return; } // one piece only, or the rest are signed out: stay put
             w.Go(next);
         }
     }

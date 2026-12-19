@@ -410,9 +410,11 @@ class App : ApplicationContext
             for (int k = 1; k <= pieces.Count; k++)
             {
                 var c = pieces[((at < 0 ? -1 : at) + k + pieces.Count) % pieces.Count];
+                // A site known to be signed out is left out, so a monitor never races through sign-in pages (Codex PR #2).
+                if (Uri.TryCreate(c, UriKind.Absolute, out var cu) && _askedHosts.Contains(cu.Host)) continue;
                 if (!others.Contains(c) && !string.Equals(c, w.Url, StringComparison.OrdinalIgnoreCase)) { next = c; break; }
             }
-            if (next == null) { w.Since = DateTime.Now; return; } // fewer pieces than monitors
+            if (next == null) { w.Since = DateTime.Now; return; } // fewer pieces than monitors, or the rest are signed out: stay put
             w.Go(next);
         }
     }
@@ -420,19 +422,54 @@ class App : ApplicationContext
     bool _mapsTold;
     /// <summary>A showcase piece that wants a Google sign-in (JoshMaps) never pops a window by itself: it is skipped and
     /// he is told once where to sign in. Everything else asks for the SOFA sign-in as before.</summary>
+    // Each app has its own sign-in (SOFA, Assets, the Access apps, JoshMaps' Google). In the showcase each site asks once per run;
+    // after that a page still signed out is skipped, never asked again (12/19/26: the old window always opened SOFA's sign-in,
+    // so a signed-out Assets or Home page asked again after every sign-in, round and round).
+    readonly HashSet<string> _askedHosts = new(StringComparer.OrdinalIgnoreCase);   // signed out: left out of the rotation
+    readonly HashSet<string> _offered = new(StringComparer.OrdinalIgnoreCase);      // its sign-in window has been shown
+    readonly Queue<string> _waiting = new();                                         // asked while another sign-in was open
     void WallNeedsSignIn(WallWindow w, string asked)
     {
-        if (Showcasing && Uri.TryCreate(asked, UriKind.Absolute, out var u) && u.Host.Equals("joshmaps.com", StringComparison.OrdinalIgnoreCase))
+        if (!Showcasing) { PromptSignIn(asked); return; }
+        Uri.TryCreate(asked, UriKind.Absolute, out var u);
+        var host = u?.Host ?? "";
+        if (host.Equals("joshmaps.com", StringComparison.OrdinalIgnoreCase))
         {
             if (!_mapsTold)
             {
                 _mapsTold = true;
                 _tray.ShowBalloonTip(8000, "JoshWall", "The 3D accounts map needs one Google sign-in: JW menu > Sign in to JoshMaps.", ToolTipIcon.Info);
             }
-            if (_signIn == null) w.BeginInvoke(() => { if (!w.IsDisposed) Advance(w, Pieces()); });
+            _askedHosts.Add(host);
+            w.BeginInvoke(() => { if (!w.IsDisposed) Advance(w, Pieces()); });
             return;
         }
+        if (_signIn != null || _askedHosts.Contains(host))
+        {
+            // Another site's sign-in is open: this one waits its turn (offered when that window closes), never dropped (Codex PR #2).
+            if (!_offered.Contains(host) && !_waiting.Contains(asked)) _waiting.Enqueue(asked);
+            _askedHosts.Add(host);
+            w.BeginInvoke(() => { if (!w.IsDisposed) Advance(w, Pieces()); });
+            return;
+        }
+        _askedHosts.Add(host);
+        _offered.Add(host);
         PromptSignIn(asked);
+    }
+
+    /// <summary>After a sign-in window closes, the next site that asked meanwhile gets its own window.</summary>
+    void NextWaiting()
+    {
+        if (_signIn != null || _signInPrompted) return; // another window is up: keep the queue for when it closes (Codex PR #2)
+        while (_waiting.Count > 0)
+        {
+            var url = _waiting.Dequeue();
+            if (!Uri.TryCreate(url, UriKind.Absolute, out var u) || _offered.Contains(u.Host)) continue;
+            if (u.Host.Equals("joshmaps.com", StringComparison.OrdinalIgnoreCase)) continue; // Google: from the tray only
+            _offered.Add(u.Host);
+            PromptSignIn(url);
+            return;
+        }
     }
 
     void PromptSignIn(string url)
@@ -447,19 +484,24 @@ class App : ApplicationContext
     {
         if (_signIn != null) { _signIn.Activate(); return; }
         _signIn = new SignInWindow();
-        _signIn.FormClosed += (_, _) => { _signIn = null; _signInPrompted = false; };
+        _signIn.FormClosed += (_, _) => { _signIn = null; _signInPrompted = false; if (Showcasing) { var t = new System.Windows.Forms.Timer { Interval = 800 }; t.Tick += (_, _) => { t.Stop(); t.Dispose(); NextWaiting(); }; t.Start(); } };
+        var start = string.IsNullOrWhiteSpace(url) ? _cfg.SignInUrl : url;
+        var win = _signIn;
         _signIn.SignedIn += async () =>
         {
-            if (_signIn?.Tag != null) return;
-            if (_signIn != null) _signIn.Tag = "done";
+            // Only this window's own completion counts: a late callback from a closed window never closes the next one (Codex PR #2).
+            if (win != _signIn || win.IsDisposed || win.Tag != null) return;
+            win.Tag = "done";
+            if (Uri.TryCreate(start, UriKind.Absolute, out var done)) _askedHosts.Remove(done.Host); // signed in: back in the rotation
             await KeepSignedIn();
-            _signIn?.Close();
+            if (!win.IsDisposed) win.Close();
             ReloadAll();
         };
+        // Open the page that asked, so its own site's sign-in is the one he does (Assets, Home, JoshMaps...); the menu's
+        // plain Sign in opens SOFA's and lets every site ask again.
+        if (string.IsNullOrWhiteSpace(url)) { _askedHosts.Clear(); _offered.Clear(); _waiting.Clear(); }
+        if (Uri.TryCreate(start, UriKind.Absolute, out var su)) _signIn.Text = "JoshWall - sign in to " + su.Host;
         _signIn.Show();
-        // JoshMaps signs in with Google, the rest with the SOFA sign-in: open the page that asked.
-        var start = url != null && Uri.TryCreate(url, UriKind.Absolute, out var u) && u.Host.Equals("joshmaps.com", StringComparison.OrdinalIgnoreCase)
-            ? url : _cfg.SignInUrl;
         await _signIn.Open(start, true);
     }
 
@@ -512,7 +554,7 @@ class App : ApplicationContext
     {
         var m = new ContextMenuStrip();
         m.Items.Add("Sign in", null, (_, _) => OpenSignIn());
-        m.Items.Add("Sign in to JoshMaps (Google)", null, (_, _) => OpenSignIn("https://joshmaps.com/3d?view=accounts&tv=1"));
+        m.Items.Add("Sign in to JoshMaps (Google)", null, (_, _) => { _askedHosts.Remove("joshmaps.com"); OpenSignIn("https://joshmaps.com/3d?view=accounts&tv=1"); });
         _miShow = new ToolStripMenuItem("Showcase our best work", null, async (_, _) =>
         {
             _cfg.ShowcaseOn = !_cfg.ShowcaseOn; _miShow.Checked = _cfg.ShowcaseOn; _cfg.Save(); await BuildWalls();
@@ -548,7 +590,6 @@ class App : ApplicationContext
         });
         m.Items.Add(_miStartup);
         m.Items.Add($"Check for updates (v{Updater.Current.ToString(3)})", null, async (_, _) => await Updater.CheckAndApply(true));
-        m.Items.Add("Set update key", null, (_, _) => Updater.AskForKey());
         m.Items.Add("Edit pages (settings file)", null, (_, _) =>
         {
             try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("notepad.exe", $"\"{Config.FilePath}\"") { UseShellExecute = true }); } catch { }
@@ -714,17 +755,26 @@ static class Updater
         _busy = true;
         try
         {
+            // The repo is public (Josh 12/19/26), so no key is needed; an old key on file is still sent if present.
             var key = ReadKey();
-            if (key == null)
-            {
-                if (tellMe) MessageBox.Show("Updates need a one-time key. Use \"Set update key\" in the JW menu.", "JoshWall");
-                return;
-            }
             using var http = new HttpClient();
             http.DefaultRequestHeaders.UserAgent.ParseAdd("JoshWall/" + Current.ToString(3));
-            http.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", key);
+            if (key != null) http.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", key);
             http.DefaultRequestHeaders.Add("X-GitHub-Api-Version", "2022-11-28");
-            using var doc = JsonDocument.Parse(await http.GetStringAsync($"https://api.github.com/repos/{Repo}/releases/latest"));
+            var latestResp = await http.GetAsync($"https://api.github.com/repos/{Repo}/releases/latest");
+            if (key != null && (latestResp.StatusCode == System.Net.HttpStatusCode.Unauthorized || latestResp.StatusCode == System.Net.HttpStatusCode.Forbidden))
+            {
+                // An old key that expired or was revoked: drop it and ask anonymously (Codex review PR #2).
+                try { File.Delete(KeyFile); } catch { }
+                http.DefaultRequestHeaders.Authorization = null;
+                latestResp = await http.GetAsync($"https://api.github.com/repos/{Repo}/releases/latest");
+            }
+            if (!latestResp.IsSuccessStatusCode)
+            {
+                if (tellMe) MessageBox.Show($"Couldn't reach the JoshWall releases (GitHub said {(int)latestResp.StatusCode}). Try again later.", "JoshWall");
+                return;
+            }
+            using var doc = JsonDocument.Parse(await latestResp.Content.ReadAsStringAsync());
             var tag = doc.RootElement.GetProperty("tag_name").GetString()?.TrimStart('v') ?? "0";
             if (!Version.TryParse(tag, out var latest) || latest <= Current)
             {

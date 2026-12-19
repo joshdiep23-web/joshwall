@@ -425,13 +425,22 @@ class App : ApplicationContext
     // Each app has its own sign-in (SOFA, Assets, the Access apps, JoshMaps' Google). In the showcase each site asks once per run;
     // after that a page still signed out is skipped, never asked again (12/19/26: the old window always opened SOFA's sign-in,
     // so a signed-out Assets or Home page asked again after every sign-in, round and round).
-    readonly HashSet<string> _askedHosts = new(StringComparer.OrdinalIgnoreCase);
+    readonly HashSet<string> _askedHosts = new(StringComparer.OrdinalIgnoreCase);   // signed out: left out of the rotation
+    readonly HashSet<string> _offered = new(StringComparer.OrdinalIgnoreCase);      // its sign-in window has been shown
+    readonly Queue<string> _waiting = new();                                         // asked while another sign-in was open
     void WallNeedsSignIn(WallWindow w, string asked)
     {
         if (!Showcasing) { PromptSignIn(asked); return; }
         Uri.TryCreate(asked, UriKind.Absolute, out var u);
         var host = u?.Host ?? "";
-        if (_signIn != null || _askedHosts.Contains(host)) { _askedHosts.Add(host); w.BeginInvoke(() => { if (!w.IsDisposed) Advance(w, Pieces()); }); return; }
+        if (_signIn != null || _askedHosts.Contains(host))
+        {
+            // Another site's sign-in is open: this one waits its turn (offered when that window closes), never dropped (Codex PR #2).
+            if (!_offered.Contains(host) && !_waiting.Contains(asked)) _waiting.Enqueue(asked);
+            _askedHosts.Add(host);
+            w.BeginInvoke(() => { if (!w.IsDisposed) Advance(w, Pieces()); });
+            return;
+        }
         if (host.Equals("joshmaps.com", StringComparison.OrdinalIgnoreCase))
         {
             if (!_mapsTold)
@@ -444,7 +453,22 @@ class App : ApplicationContext
             return;
         }
         _askedHosts.Add(host);
+        _offered.Add(host);
         PromptSignIn(asked);
+    }
+
+    /// <summary>After a sign-in window closes, the next site that asked meanwhile gets its own window.</summary>
+    void NextWaiting()
+    {
+        while (_waiting.Count > 0)
+        {
+            var url = _waiting.Dequeue();
+            if (!Uri.TryCreate(url, UriKind.Absolute, out var u) || _offered.Contains(u.Host)) continue;
+            if (u.Host.Equals("joshmaps.com", StringComparison.OrdinalIgnoreCase)) continue; // Google: from the tray only
+            _offered.Add(u.Host);
+            PromptSignIn(url);
+            return;
+        }
     }
 
     void PromptSignIn(string url)
@@ -459,7 +483,7 @@ class App : ApplicationContext
     {
         if (_signIn != null) { _signIn.Activate(); return; }
         _signIn = new SignInWindow();
-        _signIn.FormClosed += (_, _) => { _signIn = null; _signInPrompted = false; };
+        _signIn.FormClosed += (_, _) => { _signIn = null; _signInPrompted = false; if (Showcasing) { var t = new System.Windows.Forms.Timer { Interval = 800 }; t.Tick += (_, _) => { t.Stop(); t.Dispose(); NextWaiting(); }; t.Start(); } };
         var start = string.IsNullOrWhiteSpace(url) ? _cfg.SignInUrl : url;
         _signIn.SignedIn += async () =>
         {
@@ -472,7 +496,7 @@ class App : ApplicationContext
         };
         // Open the page that asked, so its own site's sign-in is the one he does (Assets, Home, JoshMaps...); the menu's
         // plain Sign in opens SOFA's and lets every site ask again.
-        if (string.IsNullOrWhiteSpace(url)) _askedHosts.Clear();
+        if (string.IsNullOrWhiteSpace(url)) { _askedHosts.Clear(); _offered.Clear(); _waiting.Clear(); }
         if (Uri.TryCreate(start, UriKind.Absolute, out var su)) _signIn.Text = "JoshWall - sign in to " + su.Host;
         _signIn.Show();
         await _signIn.Open(start, true);

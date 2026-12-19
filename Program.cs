@@ -354,6 +354,7 @@ class App : ApplicationContext
         _idle.Tick += (_, _) => IdleTick();
         _keep.Tick += async (_, _) => await KeepSignedIn();
         _show.Tick += (_, _) => ShowcaseTick(false);
+        _saverRotate.Tick += (_, _) => { _saverOffset++; SaverApply(); };
         SystemEvents.DisplaySettingsChanged += (_, _) => _ = BuildWalls();
         _ = Start();
     }
@@ -603,17 +604,60 @@ class App : ApplicationContext
         if (Native.IdleMs() >= _cfg.IdleMinutes * 60_000L && !Native.SomethingFullScreen()) _ = StartSaver();
     }
 
+    // Josh 12/19/26 2:12 PM, "Let's make it rotate": with the showcase on, the screen saver rotates the same pieces (each screen on
+    // a different one, every ShowcaseMinutes) instead of the spec sheets on every screen. Nobody is at the desk, so a piece that
+    // wants a sign-in is skipped, never asked.
+    readonly System.Windows.Forms.Timer _saverRotate = new();
+    int _saverOffset;
+    List<string> SaverPieces() => Pieces().Where(u => !(Uri.TryCreate(u, UriKind.Absolute, out var x) && _askedHosts.Contains(x.Host))).ToList();
+    /// <summary>Screen j shows piece (offset + j): every screen different, and one step moves them all (Codex PR #6).
+    /// The list is worked out again each time, so a site that drops out never leaves two screens on the same page.</summary>
+    void SaverApply()
+    {
+        var pieces = SaverPieces();
+        if (pieces.Count == 0)
+        {
+            // Nothing left that is signed in: blank screens, never a sign-in page left up (Codex PR #6).
+            foreach (var w in _savers) if (!w.IsDisposed && w.Url != "about:blank") w.Go("about:blank");
+            return;
+        }
+        for (int j = 0; j < _savers.Count; j++)
+        {
+            var w = _savers[j];
+            if (w.IsDisposed) continue;
+            var url = pieces[(_saverOffset + j) % pieces.Count];
+            if (!string.Equals(url, w.Url, StringComparison.OrdinalIgnoreCase)) w.Go(url);
+        }
+    }
+
     async Task StartSaver()
     {
         if (_savers.Count > 0) return;
         _saverStartInput = Native.LastInputTick();
+        // Showcase on: rotate the pieces, never ask anyone to sign in (nobody is at the desk), even when no piece is left.
+        bool showcase = Showcasing;
+        _saverOffset = 1; // one on from the wallpaper so it looks new
+        var pieces = SaverPieces();
+        int i = 0;
         foreach (var s in OrderedScreens())
         {
             var w = new SaverWindow(s);
-            w.NeedsSignIn += PromptSignIn;
+            if (showcase) w.NeedsSignIn += asked =>
+            {
+                if (Uri.TryCreate(asked, UriKind.Absolute, out var au)) _askedHosts.Add(au.Host);
+                w.BeginInvoke(() => { if (_savers.Contains(w)) SaverApply(); });
+            };
+            else w.NeedsSignIn += PromptSignIn;
             _savers.Add(w);
             w.Show();
-            await w.Open(_cfg.ScreenSaverUrl, true);
+            var url = showcase ? (pieces.Count > 0 ? pieces[(_saverOffset + i) % pieces.Count] : "about:blank") : _cfg.ScreenSaverUrl;
+            await w.Open(url, true);
+            i++;
+        }
+        if (showcase)
+        {
+            _saverRotate.Interval = Math.Max(1, _cfg.ShowcaseMinutes) * 60_000;
+            _saverRotate.Start();
         }
         // "Start now" from the menu: ignore the click that started it.
         await Task.Delay(800);
@@ -622,6 +666,7 @@ class App : ApplicationContext
 
     void StopSaver()
     {
+        _saverRotate.Stop();
         foreach (var w in _savers) w.Close();
         _savers.Clear();
     }

@@ -460,6 +460,7 @@ class App : ApplicationContext
     /// <summary>After a sign-in window closes, the next site that asked meanwhile gets its own window.</summary>
     void NextWaiting()
     {
+        if (_signIn != null || _signInPrompted) return; // another window is up: keep the queue for when it closes (Codex PR #2)
         while (_waiting.Count > 0)
         {
             var url = _waiting.Dequeue();

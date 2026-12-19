@@ -480,7 +480,18 @@ class App : ApplicationContext
                 if (Uri.TryCreate(c, UriKind.Absolute, out var cu) && _askedHosts.Contains(cu.Host)) continue;
                 if (!others.Contains(c) && !string.Equals(c, w.Url, StringComparison.OrdinalIgnoreCase)) { next = c; break; }
             }
-            if (next == null) { w.Since = DateTime.Now; return; } // fewer pieces than monitors, or the rest are signed out: stay put
+            if (next == null && pieces.Count > 1)
+            {
+                // Every other piece is already on another wall (short list, split screen): rather than freeze, step to the
+                // next signed-in piece even if another wall shows it too (Codex PR #5).
+                for (int k = 1; k < pieces.Count && next == null; k++)
+                {
+                    var c = pieces[((at < 0 ? -1 : at) + k + pieces.Count) % pieces.Count];
+                    if (Uri.TryCreate(c, UriKind.Absolute, out var cu2) && _askedHosts.Contains(cu2.Host)) continue;
+                    if (!string.Equals(c, w.Url, StringComparison.OrdinalIgnoreCase)) next = c;
+                }
+            }
+            if (next == null) { w.Since = DateTime.Now; return; } // one piece only, or the rest are signed out: stay put
             w.Go(next);
         }
     }

@@ -732,6 +732,13 @@ static class Updater
             if (key != null) http.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", key);
             http.DefaultRequestHeaders.Add("X-GitHub-Api-Version", "2022-11-28");
             var latestResp = await http.GetAsync($"https://api.github.com/repos/{Repo}/releases/latest");
+            if (key != null && (latestResp.StatusCode == System.Net.HttpStatusCode.Unauthorized || latestResp.StatusCode == System.Net.HttpStatusCode.Forbidden))
+            {
+                // An old key that expired or was revoked: drop it and ask anonymously (Codex review PR #2).
+                try { File.Delete(KeyFile); } catch { }
+                http.DefaultRequestHeaders.Authorization = null;
+                latestResp = await http.GetAsync($"https://api.github.com/repos/{Repo}/releases/latest");
+            }
             if (!latestResp.IsSuccessStatusCode)
             {
                 if (tellMe) MessageBox.Show($"Couldn't reach the JoshWall releases (GitHub said {(int)latestResp.StatusCode}). Try again later.", "JoshWall");

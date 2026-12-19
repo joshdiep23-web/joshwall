@@ -354,7 +354,7 @@ class App : ApplicationContext
         _idle.Tick += (_, _) => IdleTick();
         _keep.Tick += async (_, _) => await KeepSignedIn();
         _show.Tick += (_, _) => ShowcaseTick(false);
-        _saverRotate.Tick += (_, _) => { foreach (var sw in _savers.ToList()) SaverStep(sw); };
+        _saverRotate.Tick += (_, _) => { _saverOffset++; SaverApply(); };
         SystemEvents.DisplaySettingsChanged += (_, _) => _ = BuildWalls();
         _ = Start();
     }
@@ -608,21 +608,20 @@ class App : ApplicationContext
     // a different one, every ShowcaseMinutes) instead of the spec sheets on every screen. Nobody is at the desk, so a piece that
     // wants a sign-in is skipped, never asked.
     readonly System.Windows.Forms.Timer _saverRotate = new();
-    readonly Dictionary<SaverWindow, int> _saverAt = new();
+    int _saverOffset;
     List<string> SaverPieces() => Pieces().Where(u => !(Uri.TryCreate(u, UriKind.Absolute, out var x) && _askedHosts.Contains(x.Host))).ToList();
-    void SaverStep(SaverWindow w)
+    /// <summary>Screen j shows piece (offset + j): every screen different, and one step moves them all (Codex PR #6).
+    /// The list is worked out again each time, so a site that drops out never leaves two screens on the same page.</summary>
+    void SaverApply()
     {
         var pieces = SaverPieces();
-        if (pieces.Count == 0 || w.IsDisposed) return;
-        var taken = _saverAt.Where(kv => kv.Key != w).Select(kv => kv.Value % pieces.Count).ToHashSet();
-        int at = _saverAt.TryGetValue(w, out var cur) ? cur : -1;
-        for (int k = 1; k <= pieces.Count; k++)
+        if (pieces.Count == 0) return; // nothing left that is signed in: leave the screens as they are
+        for (int j = 0; j < _savers.Count; j++)
         {
-            int c = (at + k + pieces.Count) % pieces.Count;
-            if (taken.Contains(c) && k < pieces.Count) continue;
-            _saverAt[w] = c;
-            w.Go(pieces[c]);
-            return;
+            var w = _savers[j];
+            if (w.IsDisposed) continue;
+            var url = pieces[(_saverOffset + j) % pieces.Count];
+            if (!string.Equals(url, w.Url, StringComparison.OrdinalIgnoreCase)) w.Go(url);
         }
     }
 
@@ -630,30 +629,27 @@ class App : ApplicationContext
     {
         if (_savers.Count > 0) return;
         _saverStartInput = Native.LastInputTick();
-        var rotate = Showcasing && SaverPieces().Count > 0;
+        // Showcase on: rotate the pieces, never ask anyone to sign in (nobody is at the desk), even when no piece is left.
+        bool showcase = Showcasing;
+        _saverOffset = 1; // one on from the wallpaper so it looks new
+        var pieces = SaverPieces();
         int i = 0;
         foreach (var s in OrderedScreens())
         {
             var w = new SaverWindow(s);
-            if (rotate) w.NeedsSignIn += asked =>
+            if (showcase) w.NeedsSignIn += asked =>
             {
-                // Signed out: leave that site out (so the saver never races through sign-in pages) and move on.
                 if (Uri.TryCreate(asked, UriKind.Absolute, out var au)) _askedHosts.Add(au.Host);
-                w.BeginInvoke(() => { if (_savers.Contains(w)) SaverStep(w); });
+                w.BeginInvoke(() => { if (_savers.Contains(w)) SaverApply(); });
             };
             else w.NeedsSignIn += PromptSignIn;
             _savers.Add(w);
             w.Show();
-            if (rotate)
-            {
-                var pieces = SaverPieces();
-                _saverAt[w] = (i + 1) % pieces.Count; // start one piece on from the wallpaper so it looks new
-                await w.Open(pieces[_saverAt[w]], true);
-            }
-            else await w.Open(_cfg.ScreenSaverUrl, true);
+            var url = showcase ? (pieces.Count > 0 ? pieces[(_saverOffset + i) % pieces.Count] : "about:blank") : _cfg.ScreenSaverUrl;
+            await w.Open(url, true);
             i++;
         }
-        if (rotate)
+        if (showcase)
         {
             _saverRotate.Interval = Math.Max(1, _cfg.ShowcaseMinutes) * 60_000;
             _saverRotate.Start();
@@ -666,7 +662,6 @@ class App : ApplicationContext
     void StopSaver()
     {
         _saverRotate.Stop();
-        _saverAt.Clear();
         foreach (var w in _savers) w.Close();
         _savers.Clear();
     }

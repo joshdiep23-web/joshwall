@@ -548,7 +548,6 @@ class App : ApplicationContext
         });
         m.Items.Add(_miStartup);
         m.Items.Add($"Check for updates (v{Updater.Current.ToString(3)})", null, async (_, _) => await Updater.CheckAndApply(true));
-        m.Items.Add("Set update key", null, (_, _) => Updater.AskForKey());
         m.Items.Add("Edit pages (settings file)", null, (_, _) =>
         {
             try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("notepad.exe", $"\"{Config.FilePath}\"") { UseShellExecute = true }); } catch { }
@@ -714,17 +713,19 @@ static class Updater
         _busy = true;
         try
         {
+            // The repo is public (Josh 12/19/26), so no key is needed; an old key on file is still sent if present.
             var key = ReadKey();
-            if (key == null)
-            {
-                if (tellMe) MessageBox.Show("Updates need a one-time key. Use \"Set update key\" in the JW menu.", "JoshWall");
-                return;
-            }
             using var http = new HttpClient();
             http.DefaultRequestHeaders.UserAgent.ParseAdd("JoshWall/" + Current.ToString(3));
-            http.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", key);
+            if (key != null) http.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", key);
             http.DefaultRequestHeaders.Add("X-GitHub-Api-Version", "2022-11-28");
-            using var doc = JsonDocument.Parse(await http.GetStringAsync($"https://api.github.com/repos/{Repo}/releases/latest"));
+            var latestResp = await http.GetAsync($"https://api.github.com/repos/{Repo}/releases/latest");
+            if (!latestResp.IsSuccessStatusCode)
+            {
+                if (tellMe) MessageBox.Show($"Couldn't reach the JoshWall releases (GitHub said {(int)latestResp.StatusCode}). Try again later.", "JoshWall");
+                return;
+            }
+            using var doc = JsonDocument.Parse(await latestResp.Content.ReadAsStringAsync());
             var tag = doc.RootElement.GetProperty("tag_name").GetString()?.TrimStart('v') ?? "0";
             if (!Version.TryParse(tag, out var latest) || latest <= Current)
             {

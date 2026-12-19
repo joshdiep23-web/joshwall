@@ -433,14 +433,6 @@ class App : ApplicationContext
         if (!Showcasing) { PromptSignIn(asked); return; }
         Uri.TryCreate(asked, UriKind.Absolute, out var u);
         var host = u?.Host ?? "";
-        if (_signIn != null || _askedHosts.Contains(host))
-        {
-            // Another site's sign-in is open: this one waits its turn (offered when that window closes), never dropped (Codex PR #2).
-            if (!_offered.Contains(host) && !_waiting.Contains(asked)) _waiting.Enqueue(asked);
-            _askedHosts.Add(host);
-            w.BeginInvoke(() => { if (!w.IsDisposed) Advance(w, Pieces()); });
-            return;
-        }
         if (host.Equals("joshmaps.com", StringComparison.OrdinalIgnoreCase))
         {
             if (!_mapsTold)
@@ -448,6 +440,14 @@ class App : ApplicationContext
                 _mapsTold = true;
                 _tray.ShowBalloonTip(8000, "JoshWall", "The 3D accounts map needs one Google sign-in: JW menu > Sign in to JoshMaps.", ToolTipIcon.Info);
             }
+            _askedHosts.Add(host);
+            w.BeginInvoke(() => { if (!w.IsDisposed) Advance(w, Pieces()); });
+            return;
+        }
+        if (_signIn != null || _askedHosts.Contains(host))
+        {
+            // Another site's sign-in is open: this one waits its turn (offered when that window closes), never dropped (Codex PR #2).
+            if (!_offered.Contains(host) && !_waiting.Contains(asked)) _waiting.Enqueue(asked);
             _askedHosts.Add(host);
             w.BeginInvoke(() => { if (!w.IsDisposed) Advance(w, Pieces()); });
             return;

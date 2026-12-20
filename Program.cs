@@ -254,6 +254,15 @@ class WallWindow : WebForm
     readonly Rectangle _area;
     /// <summary>Kept on one page (the river half of a split screen): the showcase never moves it.</summary>
     public bool Pinned;
+    /// <summary>Screen saver: the wallpaper itself comes over every window (Josh 12/19/26: "Change the screensaver to match wall").</summary>
+    public bool OnTop { get; private set; }
+    public void Raise(bool on)
+    {
+        if (IsDisposed || OnTop == on) return;
+        OnTop = on;
+        TopMost = on;
+        if (!on) SendToBack();
+    }
     public WallWindow(Screen s, Rectangle? area = null)
     {
         _area = area ?? s.Bounds;
@@ -280,8 +289,11 @@ class WallWindow : WebForm
         if (m.Msg == Native.WM_WINDOWPOSCHANGING)
         {
             var p = Marshal.PtrToStructure<Native.WINDOWPOS>(m.LParam);
-            p.hwndInsertAfter = Native.HWND_BOTTOM;
-            p.flags &= ~Native.SWP_NOZORDER;
+            if (!OnTop)
+            {
+                p.hwndInsertAfter = Native.HWND_BOTTOM;
+                p.flags &= ~Native.SWP_NOZORDER;
+            }
             Marshal.StructureToPtr(p, m.LParam, false);
         }
         base.WndProc(ref m);
@@ -390,6 +402,7 @@ class App : ApplicationContext
 
     async Task BuildWalls()
     {
+        if (_wallSaver) StopSaver(); // rebuilding ends a wallpaper screen saver (cursor back, nothing left on top)
         foreach (var w in _walls) w.Close();
         _walls.Clear();
         if (_paused) return;
@@ -595,7 +608,7 @@ class App : ApplicationContext
     // ---------- screen saver ----------
     void IdleTick()
     {
-        if (_savers.Count > 0)
+        if (_savers.Count > 0 || _wallSaver)
         {
             if (Native.LastInputTick() != _saverStartInput) StopSaver();
             return;
@@ -630,9 +643,21 @@ class App : ApplicationContext
         }
     }
 
+    bool _wallSaver;
     async Task StartSaver()
     {
-        if (_savers.Count > 0) return;
+        if (_savers.Count > 0 || _wallSaver) return;
+        if (Showcasing && _walls.Any(w => !w.IsDisposed))
+        {
+            // The screen saver is the wallpaper itself brought over every window: same pieces, same split, still rotating.
+            _wallSaver = true;
+            _saverStartInput = Native.LastInputTick();
+            foreach (var w in _walls) w.Raise(true);
+            Cursor.Hide();
+            await Task.Delay(800); // "Start now" from the menu: ignore the click that started it
+            _saverStartInput = Native.LastInputTick();
+            return;
+        }
         _saverStartInput = Native.LastInputTick();
         // Showcase on: rotate the pieces, never ask anyone to sign in (nobody is at the desk), even when no piece is left.
         bool showcase = Showcasing;
@@ -666,6 +691,12 @@ class App : ApplicationContext
 
     void StopSaver()
     {
+        if (_wallSaver)
+        {
+            _wallSaver = false;
+            foreach (var w in _walls) w.Raise(false);
+            Cursor.Show();
+        }
         _saverRotate.Stop();
         foreach (var w in _savers) w.Close();
         _savers.Clear();

@@ -524,6 +524,14 @@ class App : ApplicationContext
         if (!Showcasing) { PromptSignIn(asked); return; }
         Uri.TryCreate(asked, UriKind.Absolute, out var u);
         var host = u?.Host ?? "";
+        if (_wallSaver)
+        {
+            // Wallpaper screen saver: nobody is at the desk, so no sign-in window (it would sit hidden under the wallpaper and
+            // stop the rotation). That site is left out until he signs in from the tray (Codex PR #7).
+            _askedHosts.Add(host);
+            w.BeginInvoke(() => { if (!w.IsDisposed) Advance(w, Pieces()); });
+            return;
+        }
         if (host.Equals("joshmaps.com", StringComparison.OrdinalIgnoreCase))
         {
             if (!_mapsTold)

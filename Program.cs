@@ -668,7 +668,18 @@ class App : ApplicationContext
             // The screen saver is the wallpaper itself brought over every window: same pieces, same split, still rotating.
             _wallSaver = true;
             _saverStartInput = Native.LastInputTick();
-            foreach (var w in _walls) w.Raise(true);
+            foreach (var w in _walls)
+            {
+                // A pane already sitting on a sign-in page moves on (or goes blank) before it is raised (Codex PR #7).
+                if (!w.IsDisposed && w.OnSignIn)
+                {
+                    if (Uri.TryCreate(w.Url, UriKind.Absolute, out var su)) _askedHosts.Add(su.Host);
+                    var was = w.Url;
+                    Advance(w, Pieces());
+                    if (string.Equals(was, w.Url, StringComparison.OrdinalIgnoreCase)) w.Go("about:blank");
+                }
+                w.Raise(true);
+            }
             Cursor.Hide();
             await Task.Delay(800); // "Start now" from the menu: ignore the click that started it
             _saverStartInput = Native.LastInputTick();

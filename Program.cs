@@ -529,7 +529,14 @@ class App : ApplicationContext
             // Wallpaper screen saver: nobody is at the desk, so no sign-in window (it would sit hidden under the wallpaper and
             // stop the rotation). That site is left out until he signs in from the tray (Codex PR #7).
             _askedHosts.Add(host);
-            w.BeginInvoke(() => { if (!w.IsDisposed) Advance(w, Pieces()); });
+            w.BeginInvoke(() =>
+            {
+                if (w.IsDisposed) return;
+                var was = w.Url;
+                Advance(w, Pieces());
+                // Could not move on (pinned half, or nothing signed in left): blank, never a sign-in page (Codex PR #7).
+                if (string.Equals(was, w.Url, StringComparison.OrdinalIgnoreCase)) w.Go("about:blank");
+            });
             return;
         }
         if (host.Equals("joshmaps.com", StringComparison.OrdinalIgnoreCase))
@@ -702,7 +709,16 @@ class App : ApplicationContext
         if (_wallSaver)
         {
             _wallSaver = false;
-            foreach (var w in _walls) w.Raise(false);
+            foreach (var w in _walls)
+            {
+                w.Raise(false);
+                // A pane blanked during the saver comes back: the pinned half to its page, the others to the next piece.
+                if (!w.IsDisposed && w.Url == "about:blank")
+                {
+                    if (w.Pinned) w.Go(_cfg.SplitPinnedUrl);
+                    else Advance(w, Pieces());
+                }
+            }
             Cursor.Show();
         }
         _saverRotate.Stop();

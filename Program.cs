@@ -254,6 +254,15 @@ class WallWindow : WebForm
     readonly Rectangle _area;
     /// <summary>Kept on one page (the river half of a split screen): the showcase never moves it.</summary>
     public bool Pinned;
+    /// <summary>Screen saver: the wallpaper itself comes over every window (Josh 12/19/26: "Change the screensaver to match wall").</summary>
+    public bool OnTop { get; private set; }
+    public void Raise(bool on)
+    {
+        if (IsDisposed || OnTop == on) return;
+        OnTop = on;
+        TopMost = on;
+        if (!on) SendToBack();
+    }
     public WallWindow(Screen s, Rectangle? area = null)
     {
         _area = area ?? s.Bounds;
@@ -280,8 +289,11 @@ class WallWindow : WebForm
         if (m.Msg == Native.WM_WINDOWPOSCHANGING)
         {
             var p = Marshal.PtrToStructure<Native.WINDOWPOS>(m.LParam);
-            p.hwndInsertAfter = Native.HWND_BOTTOM;
-            p.flags &= ~Native.SWP_NOZORDER;
+            if (!OnTop)
+            {
+                p.hwndInsertAfter = Native.HWND_BOTTOM;
+                p.flags &= ~Native.SWP_NOZORDER;
+            }
             Marshal.StructureToPtr(p, m.LParam, false);
         }
         base.WndProc(ref m);
@@ -390,6 +402,7 @@ class App : ApplicationContext
 
     async Task BuildWalls()
     {
+        if (_wallSaver) StopSaver(); // rebuilding ends a wallpaper screen saver (cursor back, nothing left on top)
         foreach (var w in _walls) w.Close();
         _walls.Clear();
         if (_paused) return;
@@ -453,7 +466,8 @@ class App : ApplicationContext
     /// A monitor the mouse is on, used in the last 2 minutes, waits (he may be playing Sump Monster).</summary>
     void ShowcaseTick(bool now)
     {
-        if (!Showcasing || _paused || _savers.Count > 0 || _signIn != null) return;
+        // An open sign-in window pauses rotation while he's here, but never the wallpaper screen saver (Codex PR #7).
+        if (!Showcasing || _paused || _savers.Count > 0 || (_signIn != null && !_wallSaver)) return;
         var pieces = Pieces();
         var mins = Math.Max(1, _cfg.ShowcaseMinutes);
         foreach (var w in _walls.ToList())
@@ -511,6 +525,21 @@ class App : ApplicationContext
         if (!Showcasing) { PromptSignIn(asked); return; }
         Uri.TryCreate(asked, UriKind.Absolute, out var u);
         var host = u?.Host ?? "";
+        if (_wallSaver)
+        {
+            // Wallpaper screen saver: nobody is at the desk, so no sign-in window (it would sit hidden under the wallpaper and
+            // stop the rotation). That site is left out until he signs in from the tray (Codex PR #7).
+            _askedHosts.Add(host);
+            w.BeginInvoke(() =>
+            {
+                if (w.IsDisposed) return;
+                var was = w.Url;
+                Advance(w, Pieces());
+                // Could not move on (pinned half, or nothing signed in left): blank, never a sign-in page (Codex PR #7).
+                if (string.Equals(was, w.Url, StringComparison.OrdinalIgnoreCase)) w.Go("about:blank");
+            });
+            return;
+        }
         if (host.Equals("joshmaps.com", StringComparison.OrdinalIgnoreCase))
         {
             if (!_mapsTold)
@@ -595,7 +624,7 @@ class App : ApplicationContext
     // ---------- screen saver ----------
     void IdleTick()
     {
-        if (_savers.Count > 0)
+        if (_savers.Count > 0 || _wallSaver)
         {
             if (Native.LastInputTick() != _saverStartInput) StopSaver();
             return;
@@ -630,9 +659,32 @@ class App : ApplicationContext
         }
     }
 
+    bool _wallSaver;
     async Task StartSaver()
     {
-        if (_savers.Count > 0) return;
+        if (_savers.Count > 0 || _wallSaver) return;
+        if (Showcasing && _walls.Any(w => !w.IsDisposed))
+        {
+            // The screen saver is the wallpaper itself brought over every window: same pieces, same split, still rotating.
+            _wallSaver = true;
+            _saverStartInput = Native.LastInputTick();
+            foreach (var w in _walls)
+            {
+                // A pane already sitting on a sign-in page moves on (or goes blank) before it is raised (Codex PR #7).
+                if (!w.IsDisposed && w.OnSignIn)
+                {
+                    if (Uri.TryCreate(w.Url, UriKind.Absolute, out var su)) _askedHosts.Add(su.Host);
+                    var was = w.Url;
+                    Advance(w, Pieces());
+                    if (string.Equals(was, w.Url, StringComparison.OrdinalIgnoreCase)) w.Go("about:blank");
+                }
+                w.Raise(true);
+            }
+            Cursor.Hide();
+            await Task.Delay(800); // "Start now" from the menu: ignore the click that started it
+            _saverStartInput = Native.LastInputTick();
+            return;
+        }
         _saverStartInput = Native.LastInputTick();
         // Showcase on: rotate the pieces, never ask anyone to sign in (nobody is at the desk), even when no piece is left.
         bool showcase = Showcasing;
@@ -666,6 +718,21 @@ class App : ApplicationContext
 
     void StopSaver()
     {
+        if (_wallSaver)
+        {
+            _wallSaver = false;
+            foreach (var w in _walls)
+            {
+                w.Raise(false);
+                // A pane blanked during the saver comes back: the pinned half to its page, the others to the next piece.
+                if (!w.IsDisposed && w.Url == "about:blank")
+                {
+                    if (w.Pinned) w.Go(_cfg.SplitPinnedUrl);
+                    else Advance(w, Pieces());
+                }
+            }
+            Cursor.Show();
+        }
         _saverRotate.Stop();
         foreach (var w in _savers) w.Close();
         _savers.Clear();

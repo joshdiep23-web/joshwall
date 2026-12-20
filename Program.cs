@@ -466,7 +466,8 @@ class App : ApplicationContext
     /// A monitor the mouse is on, used in the last 2 minutes, waits (he may be playing Sump Monster).</summary>
     void ShowcaseTick(bool now)
     {
-        if (!Showcasing || _paused || _savers.Count > 0 || _signIn != null) return;
+        // An open sign-in window pauses rotation while he's here, but never the wallpaper screen saver (Codex PR #7).
+        if (!Showcasing || _paused || _savers.Count > 0 || (_signIn != null && !_wallSaver)) return;
         var pieces = Pieces();
         var mins = Math.Max(1, _cfg.ShowcaseMinutes);
         foreach (var w in _walls.ToList())
